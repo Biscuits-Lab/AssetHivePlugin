@@ -2,7 +2,12 @@
 
 Download the plugin from [Releases](https://github.com/Biscuits-Lab/AssetHivePlugin/releases).
 
-The current source version is **1.2.9**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
+The current source version is **1.2.10**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
+
+## 1.2.10
+
+- Compatible with AssetHive 2.3.12 plant branch selection and selective Nanite Foliage reimport.
+- Fix the import commandlet include order for Unreal Build Tool checks.
 
 ## 1.2.9
 
