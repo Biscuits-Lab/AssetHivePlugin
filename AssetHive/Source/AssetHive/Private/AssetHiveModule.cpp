@@ -116,6 +116,7 @@ void FAssetHiveModule::OnTCPMessageReceived(const FString& Message)
                                                  MakeShared<FJsonValueString>(TEXT("characterLodsV2")),
                                                  MakeShared<FJsonValueString>(TEXT("characterLodTargets40_15_10_2")),
                                                  MakeShared<FJsonValueString>(TEXT("characterStatusV2")),
+												 MakeShared<FJsonValueString>(TEXT("characterStatusV3")),
                                                  MakeShared<FJsonValueString>(TEXT("characterLinkOnlyV1")),
                                                  MakeShared<FJsonValueString>(TEXT("characterLinkOnlyV2")),
                                                  MakeShared<FJsonValueString>(TEXT("characterUpgradeV1")),

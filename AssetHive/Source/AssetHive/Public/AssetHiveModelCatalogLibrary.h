@@ -8,6 +8,10 @@ class ASSETHIVE_API UAssetHiveModelCatalogLibrary : public UBlueprintFunctionLib
 {
     GENERATED_BODY()
 public:
+	// 批量查询已登记身份和已知路径，不加载资源；供只读状态协议使用。
+	UFUNCTION(BlueprintCallable, Category="AssetHive")
+	static FString QueryCharacterStatusAssets(const TArray<FString>& Keys, const TArray<FString>& Paths);
+
     UFUNCTION(BlueprintCallable, Category="AssetHive")
     static int32 GetCharacterLodQualityVersion() { return 1; }
 
