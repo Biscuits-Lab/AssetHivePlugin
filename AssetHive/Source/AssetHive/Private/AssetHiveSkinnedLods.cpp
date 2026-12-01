@@ -80,7 +80,7 @@ FString UAssetHiveModelCatalogLibrary::CompleteSkinnedLodsFromStatic(USkeletalMe
     TSharedPtr<FJsonObject> SourceMaterials;
     if (!SourceMaterialsJson.IsEmpty() && !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(SourceMaterialsJson), SourceMaterials))
         return Fail(TEXT("Invalid source material mapping"));
-    const FString Revision = TEXT("skin-v5:targets-40-15-10-2:") + SourceHash + TEXT(":") + FString::FromInt(SourceLod) + TEXT(":") + RigHash
+    const FString Revision = TEXT("skin-v6:graded-v2:targets-40-15-10-2:") + SourceHash + TEXT(":") + FString::FromInt(SourceLod) + TEXT(":") + RigHash
         + TEXT(":") + FMD5::HashAnsiString(*SourceMaterialsJson);
     TArray<int32> Pending;
     for (int32 Level = 1; Level <= 5; ++Level) {

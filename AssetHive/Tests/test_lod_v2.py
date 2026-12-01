@@ -10,6 +10,12 @@ from test_suit_import import module
 
 
 class LodV2Tests(unittest.TestCase):
+    def setUp(self):
+        # Retain coverage of the dormant implementation for the future TA design.
+        gate = patch.object(module, 'CHARACTER_SK_LODS_ENABLED', True)
+        gate.start()
+        self.addCleanup(gate.stop)
+
     def test_skin_transfer_uses_verified_material_paths_including_existing_sm_receipt(self):
         calls = []
         library = types.SimpleNamespace(complete_skinned_lods_from_static=lambda *args: calls.append(args) or json.dumps({'pending': []}))

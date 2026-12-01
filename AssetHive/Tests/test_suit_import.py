@@ -11,6 +11,7 @@ unreal_stub.EditorAssetLibrary = types.SimpleNamespace(
     get_metadata_tag=lambda obj, key: getattr(obj, 'tags', {}).get(key, ''),
     remove_metadata_tag=lambda obj, key: getattr(obj, 'tags', {}).pop(key, None))
 unreal_stub.MaterialEditingLibrary = types.SimpleNamespace()
+unreal_stub.EditorLoadingAndSavingUtils = types.SimpleNamespace(get_dirty_content_packages=lambda: [])
 class SlowTask:
     instances = []
     def __init__(self, work, desc, enabled=True):
@@ -52,6 +53,201 @@ class Asset:
 
 
 class SuitImportTests(unittest.TestCase):
+    def test_save_rechecks_packages_dirtied_by_a_later_save(self):
+        a = Asset('a', '/Game/Test/A.A', {})
+        b = Asset('b', '/Game/Test/B.B', {})
+        dirty = {'/Game/Test/B', '/Game/Unrelated/ArtistWork'}
+        saved = []
+        def packages():
+            return [types.SimpleNamespace(get_path_name=lambda p=p:p) for p in dirty]
+        def save(obj, **kwargs):
+            saved.append(obj.path)
+            dirty.discard(obj.path.split('.')[0])
+            if obj is b:
+                dirty.add('/Game/Test/A')
+            return True
+        rows = [{'key':'a','status':'unchanged'}, {'key':'b','status':'success'}]
+        with patch.object(module.unreal.EditorLoadingAndSavingUtils, 'get_dirty_content_packages', side_effect=packages), patch.object(module.EAL, 'save_loaded_asset', side_effect=save, create=True):
+            module.ensure_job_saved(rows, {'a':a,'b':b}, {})
+        self.assertEqual(saved, [b.path, a.path])
+        self.assertEqual(dirty, {'/Game/Unrelated/ArtistWork'})
+        self.assertEqual([row['status'] for row in rows], ['unchanged','success'])
+
+    def test_save_cycle_is_bounded_and_unsaved_dependency_is_not_success(self):
+        objects = {key:Asset(key, '/Game/Test/'+key+'.'+key, {}) for key in ['A','B']}
+        dirty = {'/Game/Test/A'}
+        def packages():
+            return [types.SimpleNamespace(get_path_name=lambda p=p:p) for p in dirty]
+        def save(obj, **kwargs):
+            dirty.discard(obj.path.split('.')[0])
+            dirty.add('/Game/Test/B' if obj is objects['A'] else '/Game/Test/A')
+            return True
+        rows = [{'key':key,'status':'success'} for key in objects]
+        with patch.object(module.unreal.EditorLoadingAndSavingUtils, 'get_dirty_content_packages', side_effect=packages), patch.object(module.EAL, 'save_loaded_asset', side_effect=save, create=True) as writer:
+            module.ensure_job_saved(rows, objects, {'A':{'materials':{'m':'B'}}})
+        self.assertEqual(writer.call_count,3)
+        self.assertTrue(all(row['status']=='failed' for row in rows))
+
+    def test_bone_conflict_shows_both_parents_and_target_without_altering_skeleton(self):
+        entry = {'key':'owner:skeletalMesh:main','kind':'skeletalMesh','sourcePath':str(script),
+                 'targetPath':'/Game/Characters/Hero/Asset_PJZ/SK_Test', 'skeletonPath':'/Game/Characters/Hero/Asset_PJZ/SKEL_Test', 'config':{},
+                 'bones':[{'name':'root','parent':''},{'name':'cloth','parent':'right'}],
+                 'targetBones':[{'name':'root','parent':''},{'name':'cloth','parent':'left'}]}
+        with patch.object(module, 'load', return_value=object()), patch.object(module.unreal, 'Skeleton', object, create=True), patch.object(module,'check_skeleton_extension_source_control') as extend:
+            with self.assertRaisesRegex(RuntimeError, 'FBX 父骨：right；UE 父骨：left') as error:
+                module.validate_entry(entry)
+            self.assertIn(entry['skeletonPath'], str(error.exception))
+            extend.assert_not_called()
+
+    def test_final_save_checks_only_sent_objects_and_reports_failed_dependents(self):
+        material = Asset('material', '/Game/Test/MI_Test.MI_Test', {})
+        mesh = Asset('mesh', '/Game/Test/SK_Test.SK_Test', {})
+        dirty = [types.SimpleNamespace(get_path_name=lambda: '/Game/Test/MI_Test'),
+                 types.SimpleNamespace(get_path_name=lambda: '/Game/Unrelated/ArtistWork')]
+        rows = [{'key': 'material', 'status': 'success'}, {'key': 'mesh', 'status': 'success'}]
+        entries = {'mesh': {'materials': {'cloth': 'material'}}}
+        with patch.object(module.unreal.EditorLoadingAndSavingUtils, 'get_dirty_content_packages', return_value=dirty), patch.object(module.EAL, 'save_loaded_asset', return_value=False, create=True) as save:
+            module.ensure_job_saved(rows, {'material': material, 'mesh': mesh}, entries)
+            save.assert_called_once_with(material, only_if_is_dirty=False)
+        self.assertEqual([r['status'] for r in rows], ['failed', 'failed'])
+        self.assertIn('未保存', rows[0]['message'])
+
+    def test_final_save_repairs_unchanged_receipt_with_dirty_package(self):
+        material = Asset('material', '/Game/Test/MI_Test.MI_Test', {})
+        dirty = [types.SimpleNamespace(get_path_name=lambda: '/Game/Test/MI_Test')]
+        rows = [{'key': 'material', 'status': 'unchanged'}]
+        def save(*args, **kwargs):
+            dirty.clear()
+            return True
+        with patch.object(module.unreal.EditorLoadingAndSavingUtils, 'get_dirty_content_packages', return_value=dirty), patch.object(module.EAL, 'save_loaded_asset', side_effect=save, create=True) as writer:
+            module.ensure_job_saved(rows, {'material': material}, {})
+            writer.assert_called_once()
+        self.assertEqual(rows[0]['status'], 'unchanged')
+
+    def test_final_save_rejects_true_return_if_package_remains_dirty(self):
+        material = Asset('material', '/Game/Test/MI_Test.MI_Test', {})
+        rows = [{'key': 'material', 'status': 'success'}]
+        dirty = [types.SimpleNamespace(get_path_name=lambda: '/Game/Test/MI_Test')]
+        with patch.object(module.unreal.EditorLoadingAndSavingUtils, 'get_dirty_content_packages', return_value=dirty), patch.object(module.EAL, 'save_loaded_asset', return_value=True, create=True):
+            module.ensure_job_saved(rows, {'material': material}, {})
+        self.assertEqual(rows[0]['status'], 'failed')
+
+    def test_existing_ue_only_slot_is_reported_before_import_without_guessing_proxy_use(self):
+        entry = {'key': 'mesh', 'kind': 'skeletalMesh', 'sourceHash': 'same', 'config': {}, 'materials': {'Cloth': 'cloth'}}
+        mesh = Asset('mesh', '/Game/Test/SK_Test', entry)
+        slots = [types.SimpleNamespace(material_slot_name=n, get_editor_property=lambda prop, n=n: n) for n in ['Cloth', 'lambert1']]
+        mesh.get_editor_property = lambda prop: slots
+        with self.assertRaisesRegex(RuntimeError, 'UE 模型另有材质槽：lambert1'):
+            module.check_existing_mesh_slots(mesh, entry, {})
+        self.assertEqual(entry['unresolvedMaterials'], ['lambert1'])
+        entry['materials']['lambert1'] = 'independent-helper'
+        entry['unresolvedMaterials'] = []
+        module.check_existing_mesh_slots(mesh, entry, {})
+        self.assertEqual(entry['unresolvedMaterials'], [])
+
+    def test_nonextending_skeleton_has_nonblocking_version_warning_cached_per_inspection(self):
+        from unittest.mock import Mock
+        entry = {'kind': 'skeletalMesh', 'skeletonPath': '/Game/Common/SKEL_Test', 'config': {}}
+        state = types.SimpleNamespace(is_valid=True, is_source_controlled=True, is_added=False, is_current=False)
+        control = types.SimpleNamespace(is_enabled=lambda: True, is_available=lambda: True, query_file_states=Mock(return_value=[state]))
+        paths = types.SimpleNamespace(project_content_dir=lambda: 'D:/Project/Content', convert_relative_path_to_full=lambda p:p)
+        with patch.object(module.unreal, 'SourceControl', control, create=True), patch.object(module.unreal, 'Paths', paths, create=True):
+            cache = {}
+            self.assertIn('提交前需要更新公共骨架', module.skeleton_submission_warnings(entry, cache)[0])
+            module.skeleton_submission_warnings(entry, cache)
+            control.query_file_states.assert_called_once()
+            self.assertFalse(control.query_file_states.call_args.kwargs['use_source_control_state_cache'])
+            state.is_current = True
+            self.assertEqual(module.skeleton_submission_warnings(entry, {}), [])
+
+    def test_paused_skeletal_lods_ignore_old_clients_without_touching_mesh(self):
+        entry = {'kind': 'skeletalMesh', 'config': {'lodPolicy': 'lod1-reduction-v2',
+                 'lodSources': [{'index': 1, 'sourcePath': 'missing.fbx'}], 'skinLodSource': {'sourceHash': 'old'},
+                 'lodReset': 'old-reset', 'lodResetBaseCount': 1}}
+        obj = object()  # No UE subsystem or asset properties may be accessed.
+        module.validate_lod_sources(entry)
+        self.assertIsNone(module.lod_policy_report(obj, entry, True))
+        module.verify_lod_report(entry, None)
+        self.assertFalse(module.reset_base_only(entry))
+        self.assertFalse(module.lod_reset_pending(obj, entry))
+        module.reset_model_lods(obj, entry)
+        module.apply_model_lods(obj, entry)
+        module.normalize_character_lod_policy({'suits': [{'entries': [entry]}]})
+        self.assertEqual(entry['config'], {'lodPolicy': 'disabled-sk-lods-v1'})
+
+    def test_equal_or_heavier_automatic_lods_are_not_success(self):
+        import copy
+        entry = {'config': {'lodPolicy': 'lod1-reduction-v2', 'lodSources': [{'index': 1}]}}
+        report = {'policy': 'lod1-reduction-v2', 'qualityVersion': 1, 'count': 6,
+                  'levels': [{'index': i, 'triangles': n, 'source': 'imported' if i < 2 else 'generated',
+                              'structureVerified': True} for i, n in enumerate([1000, 500, 200, 75, 50, 10])]}
+        module.verify_lod_report(entry, report)
+        for triangles in (75, 100):
+            broken = copy.deepcopy(report)
+            broken['levels'][4]['triangles'] = triangles
+            with self.assertRaisesRegex(RuntimeError, '自动 LOD 没有继续减面：LOD3=75，LOD4='):
+                module.verify_lod_report(entry, broken)
+            broken['levels'][4]['source'] = 'existing'
+            module.verify_lod_report(entry, broken)
+
+    def test_skeleton_extension_checks_fresh_p4_state_without_checkout(self):
+        from unittest.mock import Mock
+        entry = {'skeletonPath': '/Game/Common/SKEL_Test', 'skeletonAddedBones': ['cloth']}
+        state = types.SimpleNamespace(is_valid=True, is_source_controlled=True, is_added=False,
+                                      is_current=True, is_checked_out_other=False,
+                                      is_conflicted=False, is_deleted=False)
+        control = types.SimpleNamespace(is_enabled=lambda: True, is_available=lambda: True,
+                                        query_file_states=Mock(return_value=[state]))
+        paths = types.SimpleNamespace(project_content_dir=lambda: 'D:/Project/Content',
+                                      convert_relative_path_to_full=lambda value: value)
+        with patch.object(module.unreal, 'SourceControl', control, create=True), patch.object(module.unreal, 'Paths', paths, create=True), patch.object(module.EAL, 'checkout_loaded_asset', create=True) as checkout:
+            module.check_skeleton_extension_source_control(entry)
+            self.assertFalse(control.query_file_states.call_args.kwargs['use_source_control_state_cache'])
+            checkout.assert_not_called()
+            state.is_current = False
+            with self.assertRaisesRegex(RuntimeError, '骨架不是最新版本：/Game/Common/SKEL_Test'):
+                module.check_skeleton_extension_source_control(entry)
+            state.is_current = True
+            state.is_checked_out_other = True
+            state.checked_out_other = 'artist@other'
+            with self.assertRaisesRegex(RuntimeError, '占用者：artist@other'):
+                module.check_skeleton_extension_source_control(entry)
+            state.is_checked_out_other = False
+            state.is_conflicted = True
+            with self.assertRaisesRegex(RuntimeError, '骨架存在版本冲突'):
+                module.check_skeleton_extension_source_control(entry)
+            state.is_conflicted = False
+            state.is_valid = False
+            with self.assertRaisesRegex(RuntimeError, '无法读取骨架版本状态'):
+                module.check_skeleton_extension_source_control(entry)
+            entry['skeletonAddedBones'] = []
+            control.query_file_states.reset_mock()
+            module.check_skeleton_extension_source_control(entry)
+            control.query_file_states.assert_not_called()
+
+    def test_skeleton_extension_rechecks_before_any_fbx_import(self):
+        entry = {'skeletonPath': '/Game/Common/SKEL_Test', 'skeletonAddedBones': ['cloth']}
+        with patch.object(module, 'check_skeleton_extension_source_control', side_effect=RuntimeError('骨架不是最新版本')) as check, patch.object(module, 'load') as load:
+            with self.assertRaisesRegex(RuntimeError, '骨架不是最新版本'):
+                module.import_file(entry, '/Game/Test/SK_Test')
+            check.assert_called_once_with(entry)
+            load.assert_not_called()
+
+    def test_failed_save_restores_old_receipt_so_retry_cannot_claim_unchanged(self):
+        obj = Asset('owned','/Game/Test/Test',{'key':'owned','sourceHash':'old'})
+        before = dict(obj.tags)
+        with patch.object(module.EAL,'set_metadata_tag',lambda o,k,v:o.tags.__setitem__(k,v),create=True), patch.object(module.EAL,'save_loaded_asset',return_value=False,create=True):
+            with self.assertRaisesRegex(RuntimeError,'保存失败'):module.save(obj,{'key':'owned','sourceHash':'new'})
+        self.assertEqual(obj.tags,before)
+
+    def test_linked_weapon_location_survives_prefix_normalization(self):
+        canonical = '/Game/Characters/Monster/Old/Mesh/Weapon/Material/MI_Owner_Knife'
+        existing = '/Game/Characters/Monster/New/Mesh/Weapon/Material/MI_WP_Owner_02_Knife'
+        entry = {'key':'material', 'kind':'material', 'name':'MI_Owner_Knife', 'targetPath':canonical, 'config':{'family':'monster'}}
+        module.normalize_monster_weapon_names({'suits':[{'entries':[entry]}]})
+        module.preserve_existing_character_layout(entry, {'associationCanonicalPath':canonical, 'associationExistingPath':existing})
+        self.assertEqual(entry['targetPath'], existing)
+
     def test_monster_weapon_appearance_names_keep_number_and_wp(self):
         import copy
         root = '/Game/Characters/Monster/5_Minion/Minion_Villager/Mesh/Weapon'
@@ -424,6 +620,30 @@ class SuitImportTests(unittest.TestCase):
         self.assertTrue(task.closed)
         self.assertEqual(sum(task.frames), task.work)
 
+    def test_unchanged_mesh_repairs_empty_known_slot_when_material_still_exists(self):
+        for kind in ('staticMesh', 'skeletalMesh'):
+            for external in (False, True):
+                with self.subTest(kind=kind, external=external):
+                    self.setUp()
+                    self.entry.update(kind=kind, materials={} if external else {'Cloth': 'material'},
+                                      externalMaterials={'Cloth': '/Game/Test/MI_Cloth'} if external else {}, config={})
+                    mesh = Asset(self.entry['key'], self.entry['targetPath'], self.entry)
+                    slot = types.SimpleNamespace(material_interface=None, material_slot_name='Cloth',
+                                                 get_editor_property=lambda prop: 'Cloth')
+                    mesh.get_editor_property = lambda prop: [slot]
+                    with patch.object(module, 'lod_policy_report', return_value=None), patch.object(module, 'lod_reset_pending', return_value=False):
+                        row = self.inspect({mesh.path: mesh})['entries'][0]
+                        self.assertEqual(row['status'], 'ready', row)
+                        self.assertEqual(row['action'], 'repair', row)
+                        self.assertEqual(row['repair'], ['Cloth'])
+                        slot.material_interface = object()  # Preserve an artist's nonempty UE binding.
+                        row = self.inspect({mesh.path: mesh})['entries'][0]
+                        self.assertEqual(row['action'], 'unchanged', row)
+                        slot.material_interface = None
+                        slot.get_editor_property = lambda prop: 'Unmapped'
+                        row = self.inspect({mesh.path: mesh})['entries'][0]
+                        self.assertNotIn('repair', row)  # No mapping: do not guess by position.
+
     def test_manually_moved_asset_is_found_without_recreating_it(self):
         moved = Asset(self.entry['key'], '/Game/Test/Moved.Moved', self.entry)
         row = self.inspect({moved.path: moved}, {self.entry['key']: [moved]})['entries'][0]
@@ -444,6 +664,31 @@ class SuitImportTests(unittest.TestCase):
         renamed = {**entry, 'targetPath': '/Game/Characters/Monster/Renamed/Weapon/SK_WP_Renamed_Bell'}
         module.preserve_existing_character_layout(renamed, previous)
         self.assertIn('/Renamed/', renamed['targetPath'])
+
+    def test_new_resource_uses_uniquely_associated_directory(self):
+        canonical = self.entry['targetPath'].rsplit('/', 1)[0]
+        self.records = {'other': {'associationCanonicalPath':canonical+'/T_Other',
+                                 'associationExistingPath':'/Game/Test/Textures/T_Other'}}
+        result = self.inspect({})
+        self.assertEqual(result['entries'][0]['action'], 'added')
+        self.assertEqual(result['entries'][0]['targetPath'], '/Game/Test/Textures/T_Test_Head_D')
+
+    def test_conflicting_associated_directories_are_not_guessed(self):
+        canonical = self.entry['targetPath'].rsplit('/', 1)[0]
+        self.records = {str(i): {'associationCanonicalPath':canonical+'/T_Other',
+                                'associationExistingPath':f'/Game/Test{i}/T_Other'} for i in range(2)}
+        original = self.entry['targetPath']
+        self.assertEqual(self.inspect({})['entries'][0]['targetPath'], original)
+
+    def test_created_sibling_repeat_keeps_inherited_directory(self):
+        canonical = self.entry['targetPath'].rsplit('/', 1)[0]
+        inherited = '/Game/Test/Textures/T_Test_Head_D'
+        saved = {**self.entry, 'targetPath':inherited,'path':inherited}
+        self.records = {self.entry['key']:saved, 'sibling':{'associationCanonicalPath':canonical+'/T_Other','associationExistingPath':'/Game/Test/Textures/T_Other'}}
+        obj = Asset(self.entry['key'],inherited,saved)
+        result = self.inspect({inherited:obj})
+        self.assertEqual(result['entries'][0]['action'],'unchanged')
+        self.assertEqual(result['entries'][0]['targetPath'],inherited)
 
     def test_duplicate_identity_and_destination_collision_are_blocked(self):
         original = Asset(self.entry['key'], self.entry['targetPath'], self.entry)
@@ -699,3 +944,25 @@ class SuitImportTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class VtSwitchRepairTests(unittest.TestCase):
+    def test_actual_switch_repaired_before_texture_assignment_for_all_families(self):
+        for family in ['suit','monster','npc','weapon','item']:
+            state = {'enabled':False}
+            events = []
+            entry = {'config':{'family':family,'virtualTexture':True},'textures':{'D':'diffuse'}}
+            def switch(obj,name,value):
+                events.append('switch')
+                state['enabled']=value
+            with patch.object(module.MEL,'get_static_switch_parameter_names',return_value=['Use VT'],create=True), patch.object(module.MEL,'get_material_instance_static_switch_parameter_value',side_effect=lambda *a: state['enabled'],create=True), patch.object(module.MEL,'set_material_instance_static_switch_parameter_value',side_effect=switch,create=True), patch.object(module.MEL,'update_material_instance',side_effect=lambda *a: events.append('update'),create=True):
+                self.assertTrue(module.material_vt_switch_mismatch(object(),entry))
+                self.assertTrue(module.ensure_material_vt_switch(object(),entry))
+                self.assertEqual(events,['switch','update'])
+                self.assertFalse(module.ensure_material_vt_switch(object(),entry))
+
+    def test_non_vt_exception_and_direct_vt_parent(self):
+        entry={'config':{'virtualTexture':False},'textures':{'Height':'height'}}
+        with patch.object(module.MEL,'get_static_switch_parameter_names',return_value=['Use VT'],create=True), patch.object(module.MEL,'get_material_instance_static_switch_parameter_value',return_value=False,create=True):
+            self.assertFalse(module.ensure_material_vt_switch(object(),entry))
+        with patch.object(module.MEL,'get_static_switch_parameter_names',return_value=[],create=True):
+            self.assertFalse(module.ensure_material_vt_switch(object(),entry))

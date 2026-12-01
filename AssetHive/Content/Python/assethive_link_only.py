@@ -189,6 +189,12 @@ def check_dir(token):
 
 
 def prepare(job):
+    from assethive_suit_import import normalize_character_lod_policy
+    normalize_character_lod_policy(job)
+    if job.get('associationSync'):
+        import assethive_suit_import as api
+        import assethive_association_sync
+        assethive_association_sync.prepare(job, api)
     from assethive_suit_import import read_registry, same_ue_package, owned_objects
     associations = read_registry()
     identities = owned_objects([entry['key'] for suit in job['suits'] for entry in suit['entries']])
@@ -418,7 +424,8 @@ def normalize_sources(job):
         obj = unreal.EditorAssetLibrary.load_asset(row['path'])
         if snapshot(obj) != row['state'] or dependencies(obj) != row['dependencies']:
             raise RuntimeError('UE 内容或依赖已变化，请重新核验')
-        sources = [{'index': 0, 'sourcePath': row['sourcePath'], 'sourceHash': row['sourceHash']}] + [lod for lod in row.get('lodSources', []) if lod['index'] not in row.get('pendingLods', [])]
+        from assethive_suit_import import skeletal_lods_paused
+        sources = [{'index': 0, 'sourcePath': row['sourcePath'], 'sourceHash': row['sourceHash']}] + [lod for lod in row.get('lodSources', []) if not skeletal_lods_paused(row) and lod['index'] not in row.get('pendingLods', [])]
         normalized = []
         model = None
         try:

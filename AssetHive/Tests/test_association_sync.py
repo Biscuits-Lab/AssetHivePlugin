@@ -11,15 +11,15 @@ spec.loader.exec_module(module)
 
 
 class AssociationSyncTests(unittest.TestCase):
-    def prepare(self, entries, objects, records=None):
-        rows = [types.SimpleNamespace(asset_class_path=types.SimpleNamespace(asset_name='Texture2D'),
+    def prepare(self, entries, objects, records=None, path_only=False):
+        rows = [types.SimpleNamespace(asset_class_path=types.SimpleNamespace(asset_name=obj.get_class().get_name()),
                                       asset_name=path.rsplit('/', 1)[-1], package_name=path,
                                       get_tag_value=lambda key, obj=obj: obj.owner) for path, obj in objects.items()]
         module.unreal.AssetRegistryHelpers = types.SimpleNamespace(get_asset_registry=lambda: types.SimpleNamespace(get_assets_by_path=lambda *args, **kwargs: rows))
         api = types.SimpleNamespace(read_registry=lambda: records or {}, KEY='owner', load=objects.get,
                                     EAL=types.SimpleNamespace(get_metadata_tag=lambda obj, key: obj.owner),
-                                    legacy_blockout_key_matches=lambda *args: False, receipt=lambda obj: {})
-        job = {'associationSync': True, 'suits': [{'entries': entries}]}
+                                    legacy_blockout_key_matches=lambda *args: False, receipt=lambda obj: {}, object_path=lambda obj: obj.get_path_name())
+        job = {'associationSync': True, 'pathOnly': path_only, 'suits': [{'entries': entries}]}
         module.prepare(job, api)
         return job
 
@@ -35,6 +35,21 @@ class AssociationSyncTests(unittest.TestCase):
         self.prepare([entry], {'/Game/Old/T_Old_D': self.obj()})
         self.assertEqual(entry['targetPath'], '/Game/Old/T_Old_D')
         self.assertEqual(entry['associationCanonicalPath'], '/Game/Characters/New/T_Current_D')
+
+    def test_historical_blockout_suffix_is_identity_not_a_different_asset(self):
+        self.assertEqual(module.unique_candidates(['SM_Test_Head.fbx'], [('SM_Test_Head_Blockout', '/Game/Old/SM_Test_Head_Blockout')]), ['/Game/Old/SM_Test_Head_Blockout'])
+        self.assertEqual(module.unique_candidates(['SM_Test_Head.fbx'], [('SM_Test_Head_Backup', '/Game/Old/SM_Test_Head_Backup')]), [])
+
+    def test_model_only_association_keeps_unique_existing_material_bindings(self):
+        material = types.SimpleNamespace(get_name=lambda: 'MI_Test_Head', get_path_name=lambda: '/Game/Old/MI_Test_Head.MI_Test_Head')
+        mesh = types.SimpleNamespace(owner='', get_class=lambda: types.SimpleNamespace(get_name=lambda: 'StaticMesh'),
+                                     get_editor_property=lambda name: [types.SimpleNamespace(material_slot_name='MI_Test_Head', material_interface=material)])
+        entry = {'key':'one:mesh', 'kind':'staticMesh', 'name':'SM_Test_Head', 'targetPath':'/Game/New/SM_Test_Head', 'config':{},
+                 'unresolvedMaterials':['MI_Test_Head', 'MI_Unknown'], 'externalMaterials':{}}
+        self.prepare([entry], {'/Game/Old/SM_Test_Head_Blockout':mesh})
+        self.assertEqual(entry['targetPath'], '/Game/Old/SM_Test_Head_Blockout')
+        self.assertEqual(entry['externalMaterials'], {'MI_Test_Head':'/Game/Old/MI_Test_Head.MI_Test_Head'})
+        self.assertEqual(entry['unresolvedMaterials'], ['MI_Unknown'])
 
     def test_ambiguous_names_do_not_choose_arbitrary_asset(self):
         entry = self.entry()
@@ -57,6 +72,14 @@ class AssociationSyncTests(unittest.TestCase):
         self.assertIn('共享关系', first['validationError'])
         self.assertIn('共享关系', second['validationError'])
 
+    def test_location_only_can_record_existing_shared_target_without_merging_content(self):
+        first, second = self.entry(), self.entry('two:D')
+        self.prepare([first, second], {'/Game/A/T_Current_D': self.obj()}, path_only=True)
+        for entry in (first, second):
+            self.assertNotIn('validationError', entry)
+            self.assertEqual(entry['associationExistingPath'], '/Game/A/T_Current_D')
+        self.assertNotEqual(first['key'], second['key'])
+
     def test_unknown_object_is_new_and_no_fuzzy_name_match(self):
         entry = self.entry()
         self.prepare([entry], {'/Game/A/T_Current_D_Other': self.obj()})
@@ -74,6 +97,42 @@ class AssociationSyncTests(unittest.TestCase):
         entry['associationReferenceKeys'] = ['one:D', 'two:D']
         self.prepare([entry], {'/Game/A/T_Current_D': self.obj('one:D'), '/Game/B/T_Old_D': self.obj('foreign:D')}, {'two:D': {'path':'/Game/B/T_Old_D'}})
         self.assertIn('归属', entry['validationError'])
+
+    def referenced_objects(self, parameter='VT_DiffuseColor'):
+        texture = self.obj()
+        texture.get_path_name = lambda: '/Game/Old/T_First_BaseColor.T_First_BaseColor'
+        material = types.SimpleNamespace(owner='', get_name=lambda: 'MI_First',
+            get_class=lambda: types.SimpleNamespace(get_name=lambda: 'MaterialInstanceConstant'),
+            get_path_name=lambda: '/Game/Old/MI_First.MI_First',
+            get_editor_property=lambda name: [types.SimpleNamespace(parameter_info=types.SimpleNamespace(name=parameter), parameter_value=texture)])
+        mesh = types.SimpleNamespace(owner='', get_class=lambda: types.SimpleNamespace(get_name=lambda: 'StaticMesh'),
+            get_editor_property=lambda name: [types.SimpleNamespace(material_slot_name='OriginalSlot', material_interface=material)])
+        entries = [dict(self.entry(), channel='D'),
+            {'key':'material','kind':'material','name':'MI_Second','targetPath':'/Game/New/MI_Second','textures':{'D':'one:D'},'config':{}},
+            {'key':'mesh','kind':'staticMesh','name':'SM_Second','targetPath':'/Game/New/SM_Second','materials':{'OriginalSlot':'material'},'config':{}}]
+        return entries, {'/Game/Old/T_First_BaseColor':texture,'/Game/Old/MI_First':material,'/Game/Old/SM_Second':mesh}
+
+    def test_shared_references_resolve_mesh_then_material_then_texture(self):
+        for parameter in ['VT_DiffuseColor','Diffuse_VT','BaseColor']:
+            entries, objects = self.referenced_objects(parameter)
+            self.prepare(entries, objects)
+            self.assertEqual(entries[0]['targetPath'], '/Game/Old/T_First_BaseColor')
+            self.assertEqual(entries[1]['targetPath'], '/Game/Old/MI_First')
+
+    def test_unrelated_slot_and_parameter_never_guessed(self):
+        entries, objects = self.referenced_objects('UnrelatedDetailColor')
+        self.prepare(entries, objects)
+        self.assertNotIn('associationExistingPath', entries[0])
+        entries, objects = self.referenced_objects()
+        entries[2]['materials'] = {'DifferentSlot':'material'}
+        self.prepare(entries, objects)
+        self.assertNotIn('associationExistingPath', entries[1])
+
+    def test_reference_does_not_bypass_foreign_owner(self):
+        entries, objects = self.referenced_objects()
+        objects['/Game/Old/T_First_BaseColor'].owner = 'foreign'
+        self.prepare(entries, objects)
+        self.assertIn('另一个', entries[0]['associationError'])
 
 
 if __name__ == '__main__':

@@ -54,7 +54,7 @@ inline bool Reduce(const FMeshDescription& Source, float Ratio, FMeshDescription
         for (int32 Offset : Part.TriangleOffsets) Polygons.Add(Source.GetTrianglePolygon(TriangleIds[Offset]));
         // Small pieces are inexpensive and disproportionately important to the
         // silhouette. Keep their exact source attributes, including all UVs.
-        if (Part.Faces <= 128) { Protected.Append(Polygons); continue; }
+        if (Part.Faces <= 8) { Protected.Append(Polygons); continue; }
         const FMeshDescription Piece = Extract(Source, Polygons);
         const auto Original = Describe(Piece);
         FOverlappingCorners Overlaps;
@@ -68,15 +68,15 @@ inline bool Reduce(const FMeshDescription& Source, float Ratio, FMeshDescription
             Settings.PercentTriangles = Keep;
             Settings.WeldingThreshold = 0.f;
             Settings.SilhouetteImportance = EMeshFeatureImportance::Highest;
-            Settings.TextureImportance = EMeshFeatureImportance::Highest;
+            Settings.TextureImportance = Ratio >= .4f ? EMeshFeatureImportance::Highest : EMeshFeatureImportance::Normal;
             Settings.ShadingImportance = EMeshFeatureImportance::High;
             FMeshDescription Reduced;
             FStaticMeshAttributes(Reduced).Register();
             float Deviation = 0.f;
             Reducer->ReduceMeshDescription(Reduced, Deviation, Piece, Overlaps, Settings);
-            const double Limit = FMath::Max(.0001, Part.Bounds.GetSize().Length() * .01);
+            const double Limit = FMath::Max(.0001, Part.Bounds.GetSize().Length() * AssetHiveLodQuality::SurfaceTolerance(Ratio));
             if (FMath::IsFinite(Deviation) && Deviation <= Limit
-                && AssetHiveLodQuality::PreservesStructure(Original, Describe(Reduced))) {
+                && AssetHiveLodQuality::PreservesStructure(Original, Describe(Reduced), AssetHiveLodQuality::BoundsTolerance(Ratio))) {
                 FStaticMeshOperations::AppendMeshDescription(Reduced, Result, Append);
                 bAccepted = true; break;
             }
@@ -84,6 +84,6 @@ inline bool Reduce(const FMeshDescription& Source, float Ratio, FMeshDescription
         if (!bAccepted) Protected.Append(Polygons);
     }
     if (!Protected.IsEmpty()) FStaticMeshOperations::AppendMeshDescription(Extract(Source, Protected), Result, Append);
-    return AssetHiveLodQuality::PreservesStructure(Parts, Describe(Result));
+    return AssetHiveLodQuality::PreservesStructure(Parts, Describe(Result), AssetHiveLodQuality::BoundsTolerance(Ratio));
 }
 }

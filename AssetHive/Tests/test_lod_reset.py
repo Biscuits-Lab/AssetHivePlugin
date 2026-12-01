@@ -5,6 +5,12 @@ from test_suit_import import module
 
 
 class LodResetTests(unittest.TestCase):
+    def setUp(self):
+        # Retain coverage of the dormant implementation for the future TA design.
+        gate = patch.object(module, 'CHARACTER_SK_LODS_ENABLED', True)
+        gate.start()
+        self.addCleanup(gate.stop)
+
     def test_completed_token_does_not_hide_residual_lods(self):
         for kind, cls in [('staticMesh', 'StaticMeshEditorSubsystem'), ('skeletalMesh', 'SkeletalMeshEditorSubsystem')]:
             entry = {'kind': kind, 'config': {'lodReset': 'new', 'lodResetBaseCount': 1}}

@@ -6,6 +6,12 @@ from test_suit_import import module
 
 
 class WaitingRigTests(unittest.TestCase):
+    def setUp(self):
+        # Retain coverage of the dormant implementation for the future TA design.
+        gate = patch.object(module, 'CHARACTER_SK_LODS_ENABLED', True)
+        gate.start()
+        self.addCleanup(gate.stop)
+
     def test_wait_is_persistent_and_new_rig_retries(self):
         obj = types.SimpleNamespace(tags={}, count=6, rig='old')
         entry = {'kind': 'skeletalMesh', 'sourceHash': 'old-file', 'config': {

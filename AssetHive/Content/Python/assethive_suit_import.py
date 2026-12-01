@@ -101,18 +101,19 @@ def same_mesh_source(saved, entry):
 
 def preserve_existing_character_layout(entry, previous):
     """New Monster/NPC directory rules apply to new assets, not implicit moves."""
-    if entry.get('monsterWeaponNamingVersion') == 1:
+    if entry.get('monsterWeaponNamingVersion') == 1 and not previous.get('associationCanonicalPath'):
         old = previous.get('targetPath', '')
         directory, _, name = old.rpartition('/')
         corrected = re.sub(r'^(MI|T)_(?!WP_)', r'\1_WP_', name)
         if old and corrected != name and directory + '/' + corrected == entry.get('targetPath'):
             return
-    if previous.get('associationCanonicalPath') and entry.get('targetPath') in (previous['associationCanonicalPath'], previous.get('associationExistingPath')) and previous.get('associationExistingPath'):
+    associated = (previous.get('associationCanonicalPath'), previous.get('associationExistingPath'))
+    if previous.get('associationCanonicalPath') and (entry.get('targetPath') in associated or entry.get('weaponPreviousPath') in associated) and previous.get('associationExistingPath'):
         entry['associationCanonicalPath'] = previous['associationCanonicalPath']
         entry['associationExistingPath'] = previous['associationExistingPath']
         entry['targetPath'] = previous['associationExistingPath']
         if entry['kind'] == 'skeletalMesh' and not entry.get('config', {}).get('skeletonOverride'):
-            entry['skeletonPath'] = previous.get('skeletonPath', entry.get('skeletonPath'))
+            entry['skeletonPath'] = previous.get('linkedSkeletonPath') or previous.get('skeletonPath', entry.get('skeletonPath'))
             entry['config'] = {**entry['config'], 'ownSkeleton': False, 'createPhysicsAsset': False,
                                'physicsAssetPath': previous.get('config', {}).get('physicsAssetPath', '')}
             skeleton = load(entry['skeletonPath'])
@@ -179,10 +180,107 @@ def reassociated_receipt(saved, old_key, new_key):
 
 
 def save(obj, entry):
+    previous = {tag: str(EAL.get_metadata_tag(obj, tag) or '') for tag in (KEY, STAMP)}
     EAL.set_metadata_tag(obj, KEY, entry['key'])
     EAL.set_metadata_tag(obj, STAMP, json.dumps(entry, ensure_ascii=False))
-    if not EAL.save_loaded_asset(obj, only_if_is_dirty=False):
-        raise RuntimeError('UE asset save failed: ' + object_path(obj))
+    try:
+        if not EAL.save_loaded_asset(obj, only_if_is_dirty=False):
+            raise RuntimeError('UE 资源保存失败：' + object_path(obj) + '；请检查该文件的 P4 状态后重新发送。')
+    except Exception:
+        # A failed disk save is never a successful import baseline in memory.
+        for tag, value in previous.items():
+            if value: EAL.set_metadata_tag(obj, tag, value)
+            else: EAL.remove_metadata_tag(obj, tag)
+        raise
+
+
+def ensure_job_saved(rows, resolved, entries):
+    """Save only resources handled by this send, including late material edits."""
+    utility = getattr(unreal, 'EditorLoadingAndSavingUtils', None)
+    if not utility:
+        raise RuntimeError('无法核验 UE 保存状态，请更新 UE 插件后重试。')
+    def dirty_paths():
+        return {package.get_path_name().split('.', 1)[0] for package in utility.get_dirty_content_packages()}
+    handled = [(row, resolved[row['key']]) for row in rows
+               if row['status'] in ('success', 'unchanged') and resolved.get(row['key'])]
+    def fail(row, obj, reason):
+        row.update(status='failed', message='UE 资源未保存：' + object_path(obj)
+                   + '；请检查此文件的 P4 签出状态后重新发送。' + str(reason))
+    # Saving a later material/mesh can dirty an earlier resource. Rescan the
+    # job's packages after each pass; never save unrelated artist work.
+    for _ in range(3):
+        dirty = dirty_paths()
+        pending = [(row, obj) for row, obj in handled if row['status'] != 'failed'
+                   and object_path(obj).split('.', 1)[0] in dirty]
+        if not pending:
+            break
+        for row, obj in pending:
+            try:
+                if not EAL.save_loaded_asset(obj, only_if_is_dirty=False):
+                    raise RuntimeError('保存未成功')
+                if object_path(obj).split('.', 1)[0] in dirty_paths():
+                    raise RuntimeError('资源仍有未保存改动')
+            except Exception as error:
+                fail(row, obj, error)
+    dirty = dirty_paths()
+    for row, obj in handled:
+        if row['status'] != 'failed' and object_path(obj).split('.', 1)[0] in dirty:
+            fail(row, obj, '保存其他资源后再次产生未保存改动')
+    failed = {row['key'] for row in rows if row['status'] == 'failed'}
+    # A mesh cannot be reported complete when its newly assigned material failed.
+    changed = True
+    while changed:
+        changed = False
+        for row in rows:
+            entry = entries.get(row['key'], {})
+            dependencies = set(entry.get('materials', {}).values()) | set(entry.get('textures', {}).values())
+            if row['status'] in ('success', 'unchanged') and dependencies & failed:
+                row.update(status='failed', message='依赖资源未保存：' + '、'.join(sorted(dependencies & failed)) + '。请先处理对应的保存失败项，再重新发送。')
+                failed.add(row['key'])
+                changed = True
+
+
+def check_existing_mesh_slots(obj, entry, previous):
+    """Reusing a mesh must validate its actual slots, not only the old receipt."""
+    if entry.get('kind') != 'skeletalMesh' or not same_mesh_source(receipt(obj, previous), entry):
+        return
+    config = entry.get('config', {})
+    if config.get('materialMode') == 'blockout' and config.get('blockoutFallback') or config.get('deferMaterials'):
+        return
+    known = set(entry.get('materials', {})) | set(entry.get('externalMaterials', {}))
+    extra = sorted({mapped_slot_name(slot_name(slot), entry) for slot in obj.get_editor_property('materials')} - known)
+    if extra:
+        entry['unresolvedMaterials'] = sorted(set(entry.get('unresolvedMaterials', [])) | set(extra))
+        raise RuntimeError('UE 模型另有材质槽：' + '、'.join(extra) + '。请在下方选择对应材质；确认是布料代理体时选择“辅助面片”。本次会保留模型几何。')
+
+
+def skeleton_submission_warnings(entry, cache):
+    """A read-only dependency warning even when the FBX adds no bones."""
+    path = entry.get('skeletonPath', '').split('.', 1)[0]
+    if not path.startswith('/Game/') or owned_skeleton_entry(entry):
+        return []
+    if path in cache:
+        return cache[path]
+    warnings = []
+    cache[path] = warnings
+    control = getattr(unreal, 'SourceControl', None)
+    if not control or not control.is_enabled():
+        return warnings
+    try:
+        if not control.is_available():
+            raise RuntimeError('P4 未连接')
+        filename = os.path.join(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_content_dir()), path[len('/Game/'):] + '.uasset')
+        states = control.query_file_states([filename], silent=True, use_source_control_state_cache=False)
+        if len(states) != 1 or not getattr(states[0], 'is_valid', False):
+            raise RuntimeError('无法读取版本状态')
+        state = states[0]
+        if getattr(state, 'is_source_controlled', False) and not getattr(state, 'is_added', False) and not state.is_current:
+            warnings.append('提交前需要更新公共骨架：' + path + '。请保存并关闭 UE，在 P4 获取这个文件的最新版本，再打开 UE 重新检查；无需重新绑定。')
+        elif getattr(state, 'is_conflicted', False) or getattr(state, 'is_deleted', False):
+            warnings.append('公共骨架存在冲突或待删除：' + path + '。请先让 TA 处理此文件的 P4 状态，再提交。')
+    except Exception as error:
+        warnings.append('公共骨架版本尚未核对：' + path + '。请确认 P4 已登录后重新检查。' + str(error))
+    return warnings
 
 
 def registry_path():
@@ -434,6 +532,27 @@ def monster_parent(entry):
     return parent
 
 
+def material_vt_switch_mismatch(obj, entry):
+    if not entry.get('textures') or 'blockoutMaterial' in entry.get('config', {}):
+        return False
+    switches = {str(name) for name in MEL.get_static_switch_parameter_names(obj)}
+    if 'Use VT' not in switches:
+        return False  # Some parents use VT samplers directly, without a switch.
+    expected = bool(entry.get('config', {}).get('virtualTexture', True))
+    return MEL.get_material_instance_static_switch_parameter_value(obj, 'Use VT') != expected
+
+
+def ensure_material_vt_switch(obj, entry):
+    if not material_vt_switch_mismatch(obj, entry):
+        return False
+    expected = bool(entry.get('config', {}).get('virtualTexture', True))
+    MEL.set_material_instance_static_switch_parameter_value(obj, 'Use VT', expected)
+    MEL.update_material_instance(obj)
+    if material_vt_switch_mismatch(obj, entry):
+        raise RuntimeError('材质 Use VT 开关设置失败，尚未绑定贴图')
+    return True
+
+
 def configure_weapon_instance(obj, entry, previous):
     # Change only import-owned switches when new/reparented or their policy changed.
     config = entry['config']
@@ -550,11 +669,36 @@ def resolve_hero_shared_materials(entry):
             entry.setdefault('externalMaterials', {})[slot] = paths[role]
 
 
+def check_skeleton_extension_source_control(entry):
+    """Read-only check, used during inspection and again immediately before import."""
+    if not entry.get('skeletonAddedBones'):
+        return
+    path = entry['skeletonPath'].split('.', 1)[0]
+    control = getattr(unreal, 'SourceControl', None)
+    if not control or not control.is_enabled():
+        return
+    if not control.is_available():
+        raise RuntimeError('骨架版本控制未连接：' + path + '；请先在 UE 中连接 P4，再重新检查。')
+    if not path.startswith('/Game/'):
+        raise RuntimeError('待扩展骨架不在工程内容目录：' + path + '；请联系 TA 确认骨架位置。')
+    filename = os.path.join(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_content_dir()), path[len('/Game/'):] + '.uasset')
+    states = control.query_file_states([filename], silent=True, use_source_control_state_cache=False)
+    if len(states) != 1 or not getattr(states[0], 'is_valid', False):
+        raise RuntimeError('无法读取骨架版本状态：' + path + '；请确认 UE 已连接正确的 P4 工作区，再重新检查。')
+    state = states[0]
+    if getattr(state, 'is_conflicted', False) or getattr(state, 'is_deleted', False):
+        raise RuntimeError('骨架存在版本冲突或待删除：' + path + '；请联系 TA 保留本地改动并处理 P4 状态。')
+    if getattr(state, 'is_source_controlled', False) and not getattr(state, 'is_added', False) and not state.is_current:
+        raise RuntimeError('骨架不是最新版本：' + path + '；请先保存工作并关闭 UE，在 P4 对这个文件获取最新版本，然后重新打开 UE 并在 AssetHive 重新检查。服务器新版可能已经包含这些骨骼，不需要重新绑定。')
+    if getattr(state, 'is_checked_out_other', False):
+        raise RuntimeError('骨架被其他人占用：' + path + '；占用者：' + str(getattr(state, 'checked_out_other', '') or '其他同事') + '。请让对方提交并解锁，再更新文件并重新检查。')
+
+
 def validate_entry(entry, deleted_owners=()):
     config = entry.get('config', {})
     if entry['kind'] in ('staticMesh', 'skeletalMesh'):
         validate_lod_sources(entry)
-        if config.get('lodPolicy') in ('existing-settings-v1', 'lod1-reduction-v2'):
+        if not skeletal_lods_paused(entry) and config.get('lodPolicy') in ('existing-settings-v1', 'lod1-reduction-v2'):
             library = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
             method = 'complete_character_lods' if config['lodPolicy'] == 'lod1-reduction-v2' else 'complete_configured_lods'
             if not library or not hasattr(library, method) or not hasattr(library, 'protect_imported_lod'):
@@ -597,6 +741,10 @@ def validate_entry(entry, deleted_owners=()):
             raise RuntimeError('指定的共享材质不存在或类型不正确：' + path)
     if entry['kind'] != 'material' and not os.path.isfile(entry.get('sourcePath', '')):
         raise RuntimeError('Managed source missing: ' + entry.get('sourcePath', ''))
+    if entry.get('retainedAuxiliarySlots'):
+        existing = load(entry['targetPath'])
+        if not existing or not same_mesh_source(receipt(existing), entry):
+            raise RuntimeError('UE 中的布料代理体已保留；当前新 FBX 不包含它，请上传包含代理体的完整 SK 后更新：' + ', '.join(entry['retainedAuxiliarySlots']))
     if entry['kind'] == 'skeletalMesh':
         owned = owned_skeleton_entry(entry)
         skeleton = validate_weapon_helper(entry, entry.get('skeletonPath', ''), entry['key'] + ':skeleton', unreal.Skeleton, deleted_owners) if owned else load(entry.get('skeletonPath'))
@@ -635,10 +783,20 @@ def validate_entry(entry, deleted_owners=()):
                     return False
                 parent = target[parent]
             return not parent
-        incompatible = [bone['name'] for bone in incoming if not parent_matches(bone)]
+        incompatible = [bone for bone in incoming if not parent_matches(bone)]
         if not incoming or ((not owned or skeleton) and (not target or incompatible)):
-            raise RuntimeError('FBX 骨骼名称/父子层级与目标 Skeleton 不兼容：' + ', '.join(incompatible[:8]) + '；请由绑定人员确认，不修改共享骨架')
+            details = []
+            for bone in incompatible[:8]:
+                parent = (target[bone['name']] or '根节点') if bone['name'] in target else '目标骨架中没有此骨骼，新增分支未接到已有骨骼'
+                details.append(bone['name'] + '；FBX 父骨：' + (bone['parent'] or '根节点') + '；UE 父骨：' + parent)
+            if not incoming:
+                details.append('FBX 中没有可检查的骨骼')
+            elif not target:
+                details.append('目标 Skeleton 没有可检查的骨骼')
+            raise RuntimeError('FBX 骨骼名称/父子层级与目标 Skeleton 不兼容：\n' + '\n'.join(details)
+                               + '\n目标骨架：' + entry.get('skeletonPath', '') + '；请由绑定人员确认，不修改共享骨架')
         entry['skeletonAddedBones'] = [bone['name'] for bone in incoming if bone['name'] not in target] if target else []
+        check_skeleton_extension_source_control(entry)
     if entry['kind'] == 'texture' and entry['channel'] == 'N' and entry['config'].get('normalFormat', '').lower() not in ('directx', 'opengl', 'dx', 'gl'):
         raise RuntimeError('请确认法线格式 DirectX / OpenGL')
     if entry['kind'] == 'material':
@@ -733,13 +891,52 @@ def normalize_monster_weapon_names(job):
                     entry[field] = {slot: remapped.get(path, path) for slot, path in entry[field].items()}
 
 
+# Kept behind a gate until the TA cloth LOD design is ready.
+CHARACTER_SK_LODS_ENABLED = False
+
+
+def skeletal_lods_paused(entry):
+    return not CHARACTER_SK_LODS_ENABLED and entry.get('kind') == 'skeletalMesh'
+
+
+def normalize_character_lod_policy(job):
+    for suit in job.get('suits', []):
+        for entry in suit.get('entries', []):
+            if skeletal_lods_paused(entry):
+                config = entry.setdefault('config', {})
+                config['lodPolicy'] = 'disabled-sk-lods-v1'
+                for key in ('lodSources', 'lodImportVersion', 'lodReductionProfile', 'skinLodSource',
+                            'lodReset', 'lodResetBaseCount', 'ignoreEmbeddedLods'):
+                    config.pop(key, None)
+
+
 def inspect(job):
+    normalize_character_lod_policy(job)
     normalize_monster_weapon_names(job)
     if job.get('associationSync'):
         from types import SimpleNamespace
         import assethive_association_sync
         assethive_association_sync.prepare(job, SimpleNamespace(**globals()))
     records = read_registry()
+    skeleton_warnings = {}
+    # A missing/new sibling belongs in the directory already associated by the
+    # user, rather than recreating the desktop's historical folder alongside it.
+    directories = {}
+    for saved in records.values():
+        canonical, existing = saved.get('associationCanonicalPath'), saved.get('associationExistingPath')
+        if canonical and existing:
+            directories.setdefault(canonical.rsplit('/', 1)[0], set()).add(existing.rsplit('/', 1)[0])
+    for suit in job['suits']:
+        for entry in suit['entries']:
+            directory, _, name = entry['targetPath'].rpartition('/')
+            destinations = directories.get(directory, set())
+            if len(destinations) == 1:
+                inherited = next(iter(destinations)) + '/' + name
+                previous = records.get(entry['key'], {})
+                # Repeat sends of a newly created sibling retain that inherited
+                # directory too. An actual filename change still remains a rename.
+                if not previous or previous.get('targetPath') == inherited:
+                    entry['targetPath'] = inherited
     import assethive_material_handoff
     planned = {entry['key']: entry for suit in job['suits'] for entry in suit['entries']}
     def saved_material_entry(key, target=None):
@@ -861,6 +1058,7 @@ def inspect(job):
                 entry['targetBones'] = json.loads(catalog.get_link_skeleton_bones(load(entry['skeletonPath'])))
             validate_entry(entry, deleted_owners)
             if obj:
+                check_existing_mesh_slots(obj, entry, previous)
                 key = str(EAL.get_metadata_tag(obj, KEY))
                 if not key and previous.get('linkOnly') and same_ue_package(previous.get('path'), object_path(obj)):
                     key = entry['key']
@@ -930,9 +1128,11 @@ def inspect(job):
                 row['action'] = 'updated'
         row['effectiveDependencies'] = list(entry.get('materials', entry.get('textures', {})).values())
         row['effectiveUnresolvedMaterials'] = entry.get('unresolvedMaterials', [])
+        row['effectiveExternalMaterials'] = entry.get('externalMaterials', {})
         if entry.get('kind') == 'skeletalMesh':
             row['skeletonPath'] = entry.get('skeletonPath', '')
             row['skeletonAddedBones'] = entry.get('skeletonAddedBones', [])
+            row['submissionWarnings'] = skeleton_submission_warnings(entry, skeleton_warnings)
         rows.append(row)
     missing = {row['key'] for row in rows if row['status'] == 'missing'}
     row_by_key = {row['key']: row for row in rows}
@@ -950,6 +1150,10 @@ def inspect(job):
             repair = [channel for channel, key in entry['textures'].items()
                       if key in missing and parameters.get(channel) in overrides and not overrides[parameters[channel]]]
             saved = receipt(obj, records.get(entry['key']))
+            if material_vt_switch_mismatch(obj, entry):
+                # Rebind all channels after switching: UE can reset parameter overrides.
+                repair += list(entry.get('textures', {}))
+                row['message'] = '先修正材质 Use VT 开关，再重新绑定贴图'
             if not saved.get('materialBindingVersion'):
                 current = current_material_values(obj, entry)
                 applied = saved.get('appliedMaterial', {}).get('textures', {})
@@ -957,12 +1161,37 @@ def inspect(job):
                            and current['textures'].get(channel) == applied.get(channel)]
         elif entry['kind'] in ('staticMesh', 'skeletalMesh'):
             slots = obj.get_editor_property('static_materials' if entry['kind'] == 'staticMesh' else 'materials')
-            repair = [slot_name(slot) for slot in slots
-                          if not slot.material_interface and entry.get('materials', {}).get(slot_name(slot)) in missing]
+            # The mapping is already validated. An empty slot needs repair even
+            # when its material still exists; do not overwrite nonempty UE edits.
+            repair = [mapped_slot_name(slot_name(slot), entry) for slot in slots
+                      if not slot.material_interface and
+                      (entry.get('materials', {}).get(mapped_slot_name(slot_name(slot), entry))
+                       or entry.get('externalMaterials', {}).get(mapped_slot_name(slot_name(slot), entry)))]
         if weapon_physics_enabled(entry) and not obj.get_editor_property('physics_asset'):
             row.update(action='updated', message='补充武器物理资产')
         elif repair:
             row.update(action='repair', repair=repair, message='补齐已管理的贴图或材质引用')
+    import assethive_shared_references
+    from types import SimpleNamespace
+    shared_keys = {key for _, entry in resources for key in entry.get('sharedReferenceKeys', [])}
+    shared_index = owned_objects(list(shared_keys)) if shared_keys else {}
+    shared_api = SimpleNamespace(**globals())
+    shared_api.owned_objects = lambda keys: {key: shared_index.get(key, []) for key in keys}
+    for _, entry in resources:
+        row = row_by_key[entry['key']]
+        if row['status'] == 'blocked' or entry['kind'] not in ('texture', 'material'):
+            continue
+        previous = records.get(entry['key'], {})
+        entry['associationReferencePaths'] = sorted(set(entry.get('associationReferencePaths', [])) | set(previous.get('associationReferencePaths', [])))
+        try:
+            updates = assethive_shared_references.plan(entry, previous, records, shared_api)
+            if updates:
+                row['sharedReferenceUpdates'] = updates
+                if row['action'] == 'unchanged':
+                    row['action'] = 'repair'
+                row['message'] = (row.get('message', '') + ' 本次会同步 ' + str(len(updates)) + ' 个模型或材质的共享引用，无需重新绑定。').strip()
+        except Exception as error:
+            row.update(status='blocked', message=str(error))
     current_keys = {entry['key'] for _, entry in resources}
     for suit in job['suits']:
         if suit.get('selectedSlot'):
@@ -976,6 +1205,8 @@ def inspect(job):
 
 
 def validate_lod_sources(entry):
+    if skeletal_lods_paused(entry):
+        return None
     skin_source = entry.get('config', {}).get('skinLodSource')
     if skin_source:
         if entry['kind'] != 'skeletalMesh' or skin_source.get('version') != 1 or skin_source.get('sourceLod') not in (0, 1):
@@ -999,6 +1230,8 @@ def validate_lod_sources(entry):
 
 
 def lod_policy_report(obj, entry, regenerate=False, source_changed=True):
+    if skeletal_lods_paused(entry):
+        return None
     policy = entry.get('config', {}).get('lodPolicy')
     if policy not in ('existing-settings-v1', 'lod1-reduction-v2'):
         return None
@@ -1060,6 +1293,8 @@ def lod_policy_report(obj, entry, regenerate=False, source_changed=True):
 
 
 def verify_lod_report(entry, report):
+    if skeletal_lods_paused(entry):
+        return None
     if report and report.get('waitingForRig'):
         if entry.get('kind') != 'skeletalMesh' or not entry.get('config', {}).get('skinLodSource') or report.get('count') != 1 or [r.get('index') for r in report.get('levels', [])] != [0]:
             raise RuntimeError('等待新版骨骼模型时必须仅保留 SK LOD0')
@@ -1080,15 +1315,25 @@ def verify_lod_report(entry, report):
     if entry.get('config', {}).get('skinLodSource') or 1 in levels and levels[1].get('source') in ('imported', 'existing'):
         if report.get('missing') or report.get('pending') or any(levels.get(i, {}).get('triangles', 0) <= 0 or (levels[i].get('source') == 'generated' and not levels[i].get('structureVerified')) for i in range(2, 6)):
             raise RuntimeError('UE LOD2–5 自动减面未完成，请检查减面模块并重试')
+        stalled = [i for i in range(2, 6) if levels[i].get('source') == 'generated'
+                   and levels.get(i - 1, {}).get('triangles', 0) > 2
+                   and levels[i]['triangles'] >= levels[i - 1]['triangles']]
+        if stalled:
+            counts = '；'.join('LOD%d=%d，LOD%d=%d' % (i - 1, levels[i - 1]['triangles'], i, levels[i]['triangles']) for i in stalled)
+            raise RuntimeError('自动 LOD 没有继续减面：' + counts + '。请联系 TA 检查自动减面结果；不能将这些等级记为已完成。')
 
 
 def reset_base_only(entry):
+    if skeletal_lods_paused(entry):
+        return False
     config = entry.get('config', {})
     return bool(config.get('lodReset') and config.get('lodResetBaseCount') == 1
                 and not config.get('lodSources') and not config.get('skinLodSource'))
 
 
 def lod_reset_pending(obj, entry):
+    if skeletal_lods_paused(entry):
+        return False
     token = entry.get('config', {}).get('lodReset')
     if token and EAL.get_metadata_tag(obj, 'AssetHive.LodReset') != token:
         return True
@@ -1100,6 +1345,8 @@ def lod_reset_pending(obj, entry):
 
 
 def reset_model_lods(obj, entry):
+    if skeletal_lods_paused(entry):
+        return None
     """Explicit base revision invalidation; only called during confirmed send."""
     kind = unreal.SkeletalMeshEditorSubsystem if entry['kind'] == 'skeletalMesh' else unreal.StaticMeshEditorSubsystem
     subsystem = unreal.get_editor_subsystem(kind) or unreal.get_default_object(kind)
@@ -1114,6 +1361,8 @@ def reset_model_lods(obj, entry):
 
 
 def apply_model_lods(obj, entry, previous=None):
+    if skeletal_lods_paused(entry):
+        return None
     levels = entry.get('config', {}).get('lodSources', [])
     adaptive = entry.get('config', {}).get('lodPolicy') in ('existing-settings-v1', 'lod1-reduction-v2')
     if not levels and not adaptive:
@@ -1148,6 +1397,7 @@ def apply_model_lods(obj, entry, previous=None):
 
 
 def import_file(entry, destination):
+    check_skeleton_extension_source_control(entry)
     if entry.get('skeletonAddedBones'):
         # Only confirmed imports may extend a shared skeleton. Check out before
         # FBX import mutates it; inspect never writes or checks anything out.
@@ -1204,7 +1454,7 @@ def import_file(entry, destination):
             options.static_mesh_import_data.auto_generate_collision = False
         # Normalize each FBX source axis system, independent of editor import presets.
         mesh_import_data = options.skeletal_mesh_import_data if skeletal else options.static_mesh_import_data
-        mesh_import_data.set_editor_property('import_mesh_lods', True)
+        mesh_import_data.set_editor_property('import_mesh_lods', not skeletal_lods_paused(entry))
         mesh_import_data.set_editor_property('convert_scene', True)
         mesh_import_data.set_editor_property('force_front_x_axis', False)
         task.options = options
@@ -1385,6 +1635,18 @@ def apply_job(job):
                                 resolved[dep] = existing_material
                 if row['action'] not in ('unchanged', 'renamed', 'relinked') and any(dep not in resolved for dep in dependencies.values()):
                     raise RuntimeError('必要依赖未完成，当前资源待处理')
+                import assethive_shared_references
+                from types import SimpleNamespace
+                shared_api = SimpleNamespace(**globals())
+                shared_updates = row.get('sharedReferenceUpdates', []) if decision != 'keepUE' else []
+                if decision == 'keepUE' and row.get('sharedReferenceUpdates'):
+                    row['sharedReferenceUpdates'] = []
+                    row['message'] = '已保留 UE 设置；本次没有统一旧副本的共享引用。'
+                writable = list(shared_updates)
+                current_path = row.get('path', entry['targetPath']).split('.')[0]
+                if entry.get('sharedReferenceKeys') and entry['kind'] in ('texture', 'material') and load(current_path) and row['action'] != 'unchanged':
+                    writable.append({'path': current_path})
+                assethive_shared_references.preflight(writable, shared_api)
                 destination = row.get('path', entry['targetPath']).split('.')[0]
                 obj = load(destination)
                 if decision == 'adopt':
@@ -1417,6 +1679,7 @@ def apply_job(job):
                             previous_receipt = reassociated_receipt(previous_receipt, row['oldKey'], key)
                         if previous_receipt.get('config', {}).get('parentPath') != entry['config']['parentPath']:
                             MEL.set_material_instance_parent(obj, parent)
+                        vt_rebind = material_vt_switch_mismatch(obj, entry)
                         if weapon_material_entry(entry):
                             configure_weapon_instance(obj, entry, previous_receipt)
                         elif monster_material_entry(entry):
@@ -1429,6 +1692,10 @@ def apply_job(job):
                                         MEL.set_material_instance_static_switch_parameter_value(obj, switch, enabled)
                         configure_hair_instance(obj, entry, previous_receipt)
                         configure_emissive_instance(obj, entry, previous_receipt)
+                        vt_changed = ensure_material_vt_switch(obj, entry)
+                        if vt_rebind or vt_changed:
+                            MEL.update_material_instance(obj)
+                            row['repair'] = list(entry.get('textures', {}))
                         apply_material_textures(obj, entry, previous_receipt, resolved, decision, row.get('repair', []))
                 else:
                     prior_config = receipt(obj, records.get(key)).get('config', {}) if obj else {}
@@ -1485,7 +1752,7 @@ def apply_job(job):
                         slots = obj.get_editor_property(prop)
                         for index, slot in enumerate(slots):
                             name = mapped_slot_name(slot_name(slot), entry)
-                            if str(slot.material_slot_name) in old_materials and name not in row.get('repair', []) and not adopt_item_materials and not entry.get('adoptStaticMaterials') and decision != 'applyMapping' and entry.get('config', {}).get('materialMode') != 'blockout' and (old_config or {}).get('materialMode') != 'blockout':
+                            if str(slot.material_slot_name) in old_materials and name not in entry.get('auxiliarySlots', []) and name not in row.get('repair', []) and not adopt_item_materials and not entry.get('adoptStaticMaterials') and decision != 'applyMapping' and entry.get('config', {}).get('materialMode') != 'blockout' and (old_config or {}).get('materialMode') != 'blockout':
                                 slot.material_interface = old_materials[str(slot.material_slot_name)]
                             elif name in entry['materials']:
                                 slot.material_interface = resolved[entry['materials'][name]]
@@ -1519,6 +1786,9 @@ def apply_job(job):
                     stage = time.perf_counter()
                     save(obj, saved)
                     timings['saveMs'] += round((time.perf_counter() - stage) * 1000)
+                if shared_updates:
+                    assethive_shared_references.apply(shared_updates, obj, entry, records, shared_api)
+                    write_registry(records)
                 if job.get('associationSync') and entry.get('associationMergePaths'):
                     duplicates = [load(path) for path in entry['associationMergePaths']]
                     allowed = set(entry.get('associationReferenceKeys', [])) | {key}
@@ -1575,6 +1845,7 @@ def apply_job(job):
             except Exception as error:
                 row.update(status='failed', message=str(error))
                 unreal.log_error('AssetHive Suit: ' + traceback.format_exc())
+    ensure_job_saved(checked['entries'], resolved, by_key)
     # Old Blockout materials remain for manual cleanup; never scan/delete them here.
     timings['totalMs'] = round((time.perf_counter() - started) * 1000)
     checked['timings'] = timings
@@ -1584,7 +1855,7 @@ def apply_job(job):
 
 def suit_status(job):
     if job.get('capabilityProbe'):
-        capabilities = ['characterStatusV2', 'characterLinkOnlyV1', 'characterLodResetV2', 'characterBlockoutV1', 'characterBlockoutInstancesV2', 'characterShadingMaskV1', 'characterMaterialHandoffV1', 'characterAssociationSyncV1']
+        capabilities = ['characterStatusV2', 'characterLinkOnlyV1', 'characterLodResetV2', 'characterBlockoutV1', 'characterBlockoutInstancesV2', 'characterShadingMaskV1', 'characterMaterialHandoffV1', 'characterAssociationSyncV1', 'characterPathAssociationV1', 'characterSharedReferencesV1']
         library = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
         if library and all(hasattr(library, name) for name in ('parse_link_mesh_source', 'release_link_mesh_source', 'reimport_linked_model', 'get_link_skeleton_bones', 'verify_groom_source', 'copy_groom_import_options')):
             capabilities.append('characterLinkOnlyV2')
@@ -1624,7 +1895,10 @@ def run_job_file(input_path, output_path):
             job = json.load(source)
         if job.get('version') != 1:
             raise RuntimeError('Unsupported Suit protocol')
-        if job.get('phase') in ('linkInspect', 'linkNormalize', 'linkApply'):
+        if job.get('phase') in ('pathInspect', 'pathApply'):
+            import runpy
+            result = runpy.run_path(os.path.join(os.path.dirname(__file__), 'assethive_path_association.py'))['run'](job)
+        elif job.get('phase') in ('linkInspect', 'linkNormalize', 'linkApply'):
             import runpy
             result = runpy.run_path(os.path.join(os.path.dirname(__file__), 'assethive_link_only.py'))['run'](job)
         elif job.get('phase') == 'status':

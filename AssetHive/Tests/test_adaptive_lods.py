@@ -8,6 +8,12 @@ from unittest.mock import patch
 from test_suit_import import module, Asset
 
 class AdaptiveLodTests(unittest.TestCase):
+    def setUp(self):
+        # Exercise the retained algorithm independently of the production pause.
+        gate = patch.object(module, 'CHARACTER_SK_LODS_ENABLED', True)
+        gate.start()
+        self.addCleanup(gate.stop)
+
     def test_full_artist_chain_and_incremental_update_preserve_manual_levels(self):
         with tempfile.TemporaryDirectory() as folder:
             sources=[]

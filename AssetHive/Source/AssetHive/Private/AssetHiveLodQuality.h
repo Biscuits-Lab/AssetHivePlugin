@@ -62,7 +62,16 @@ inline TArray<FPart> Describe(const TArray<FVector3f>& Positions, const TArray<u
     return Result;
 }
 
-inline bool PreservesStructure(const TArray<FPart>& Source, const TArray<FPart>& Reduced)
+// Far LODs retain components and holes, but tolerate more surface displacement.
+inline float BoundsTolerance(float Ratio)
+{
+    return Ratio >= .4f ? .025f : Ratio >= .15f ? .05f : Ratio >= .1f ? .075f : .1f;
+}
+inline float SurfaceTolerance(float Ratio)
+{
+    return Ratio >= .4f ? .01f : Ratio >= .15f ? .025f : Ratio >= .1f ? .04f : .08f;
+}
+inline bool PreservesStructure(const TArray<FPart>& Source, const TArray<FPart>& Reduced, double BoundsFraction = .025)
 {
     if (Source.IsEmpty() || Source.Num() != Reduced.Num()) return false;
     TSet<int32> Matched;
@@ -78,7 +87,7 @@ inline bool PreservesStructure(const TArray<FPart>& Source, const TArray<FPart>&
         if (Best == INDEX_NONE) return false;
         // Bound displacement relative to EACH component, not the whole mesh:
         // tiny chain links must not disappear inside a large costume's budget.
-        const double Tolerance = FMath::Max(0.0001, Part.Bounds.GetSize().Length() * 0.025);
+        const double Tolerance = FMath::Max(0.0001, Part.Bounds.GetSize().Length() * BoundsFraction);
         if (!Part.Bounds.Min.Equals(Reduced[Best].Bounds.Min, Tolerance)
             || !Part.Bounds.Max.Equals(Reduced[Best].Bounds.Max, Tolerance)) return false;
         Matched.Add(Best);
