@@ -290,6 +290,22 @@ def prepare_stage(variant, material_paths, destination):
     return str(destination)
 
 
+def can_merge_material_slots(saved_materials, material_paths):
+    """让 USD 同时合并槽和 Assembly 映射；不能由槽数组裁剪来代替。
+
+    旧版按部件追加的槽可能被用户分别改过材质。仅重导网格时，无法从
+    旧槽可靠还原这些覆盖对应的源材质组，因此保留有歧义的旧布局。
+    """
+    source_materials = set(material_paths.values())
+    for slots in saved_materials.values():
+        identities = {slot.material_interface.get_path_name() if slot.material_interface else None for slot in slots}
+        if identities <= source_materials:
+            continue
+        if len(identities) > len(source_materials) or (len(identities) > 1 and len(slots) > len(identities)):
+            return False
+    return True
+
+
 def import_variant(variant, folder, material_paths, derived_dir, preserve_materials=False):
     import unreal
     base, _, primary_path = variant_paths(folder, variant)
@@ -301,12 +317,15 @@ def import_variant(variant, folder, material_paths, derived_dir, preserve_materi
             obj = unreal.load_asset(asset_path)
             if isinstance(obj, unreal.SkeletalMesh):
                 saved_materials[obj.get_path_name()] = list(obj.get_editor_property("materials"))
+    merge_slots = can_merge_material_slots(saved_materials, material_paths)
+    if not merge_slots:
+        unreal.log(f"Nanite Foliage: 保留 {variant['name']} 的不同材质绑定及槽位布局")
     filename = prepare_stage(variant, material_paths, Path(derived_dir) / f"{base}.usda")
     options = unreal.UsdStageImportOptions()
     for key, value in dict(import_actors=False, import_geometry=True, import_materials=True, import_skeletal_animations=False,
                            import_level_sequences=False, import_groom_assets=False, import_sounds=False, import_sparse_volume_textures=False,
                            use_existing_asset_cache=False, prim_path_folder_structure=False, render_context_to_import="unreal",
-                           merge_identical_material_slots=False, share_assets_for_identical_prims=False).items():
+                           merge_identical_material_slots=merge_slots, share_assets_for_identical_prims=False).items():
         options.set_editor_property(key, value)
     options.set_editor_property("existing_asset_policy", unreal.ReplaceAssetPolicy.REPLACE)
     task = unreal.AssetImportTask()
