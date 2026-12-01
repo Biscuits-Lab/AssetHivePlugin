@@ -51,6 +51,10 @@ public:
     UFUNCTION(BlueprintCallable, Category="AssetHive")
     static bool AssignExistingSkeleton(class USkeletalMesh* Model, class USkeleton* Skeleton, bool bAllowCompatibleExtensions = false);
 
+    // Applies only the parent changes explicitly confirmed for this send.
+    UFUNCTION(BlueprintCallable, Category="AssetHive")
+    static bool MergeConfirmedSkeletonHierarchy(class USkeletalMesh* Model, class USkeleton* Skeleton, const FString& ChangesJson);
+
     UFUNCTION(BlueprintCallable, Category="AssetHive")
     static class USkeleton* CreateSkeletonForMesh(class USkeletalMesh* Model, const FString& PackagePath);
 

@@ -2,8 +2,13 @@
 
 Download the plugin from [Releases](https://github.com/Biscuits-Lab/AssetHivePlugin/releases).
 
-The current source version is **1.2.10**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
+The current source version is **1.2.14**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
 
+## 1.2.14
+
+- Preserve rigged model geometry and added material slots; reuse matching static-model materials by name and keep independent materials for new slots.
+- Show the exact bone connection conflict and apply shared skeleton changes only after confirmation.
+- Restore saved materials in empty skeletal mesh slots and preserve existing LOD and clothing data.
 ## 1.2.10
 
 - Compatible with AssetHive 2.3.12 plant branch selection and selective Nanite Foliage reimport.

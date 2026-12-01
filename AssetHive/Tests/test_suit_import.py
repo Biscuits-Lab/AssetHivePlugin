@@ -99,6 +99,70 @@ class SuitImportTests(unittest.TestCase):
             self.assertIn(entry['skeletonPath'], str(error.exception))
             extend.assert_not_called()
 
+    def test_confirmed_parent_change_keeps_original_bone_names_for_every_family(self):
+        import copy
+        for family in ['suit', 'monster', 'npc', 'weapon', 'item']:
+            with self.subTest(family=family):
+                root = {'suit':module.ROOT,'monster':module.MONSTER_ROOT,'npc':module.NPC_ROOT,'weapon':module.WEAPON_ROOT,'item':module.ITEM_ROOT}[family]
+                core = [{'name':'root','parent':''},{'name':'left','parent':'root'},{'name':'right','parent':'root'}]
+                entry = {'key':'owner:skeletalMesh:main','kind':'skeletalMesh','name':'SK_Any','sourcePath':str(script),'sourceHash':'one',
+                         'targetPath':root+'SK_Any','skeletonPath':root+'SKEL_Any','config':{'family':family},
+                         'bones':core+[{'name':'helper','parent':'right'},{'name':'helper_new','parent':'helper'}],
+                         'targetBones':core+[{'name':'helper','parent':'left'}]}
+                original = copy.deepcopy(entry['bones'])
+                library = types.SimpleNamespace(merge_confirmed_skeleton_hierarchy=lambda *args: self.fail('inspect must not write'))
+                with patch.object(module,'load',return_value=object()), patch.object(module.unreal,'Skeleton',object,create=True), patch.object(module.unreal,'AssetHiveModelCatalogLibrary',library,create=True), patch.object(module,'check_skeleton_extension_source_control'):
+                    with self.assertRaisesRegex(RuntimeError,'同名骨骼父级冲突'):
+                        module.validate_entry(entry)
+                    self.assertFalse(entry['skeletonConflict']['confirmed'])
+                    entry['skeletonHierarchyApproval'] = entry['skeletonConflict']['token']
+                    module.validate_entry(entry)
+                    self.assertTrue(entry['skeletonConflict']['confirmed'])
+                    self.assertEqual(entry['skeletonParentChanges'][0]['bone'],'helper')
+                    self.assertEqual(entry['skeletonAddedBones'],['helper_new'])
+                    self.assertEqual(entry['bones'], original)
+                    entry['sourceHash'] = 'two'
+                    with self.assertRaisesRegex(RuntimeError,'同名骨骼父级冲突'):
+                        module.validate_entry(entry)
+                    self.assertNotIn('skeletonParentChanges',entry)
+
+    def test_unique_helper_branch_resolves_collision_for_all_character_families(self):
+        import copy
+        for family in ['suit', 'monster', 'npc', 'weapon', 'item']:
+            with self.subTest(family=family):
+                core = [{'name': 'root', 'parent': ''}, {'name': 'left', 'parent': 'root'}, {'name': 'right', 'parent': 'root'}]
+                old = core + [{'name': 'ClothA', 'parent': 'left'}, {'name': 'ClothB', 'parent': 'ClothA'}]
+                source = core + [{'name': 'ClothA', 'parent': 'right'}, {'name': 'ClothB', 'parent': 'ClothA'}, {'name': 'ClothC', 'parent': 'ClothB'}]
+                root = {'suit': module.ROOT, 'monster': module.MONSTER_ROOT, 'npc': module.NPC_ROOT, 'weapon': module.WEAPON_ROOT, 'item': module.ITEM_ROOT}[family]
+                entry = {'key': 'owner:skeletalMesh:main', 'name': 'SK_AnyAsset', 'kind': 'skeletalMesh', 'sourcePath': str(script),
+                         'targetPath': root + 'SK_Test', 'skeletonPath': root + 'SKEL_Test',
+                         'config': {'family': family}, 'targetBones': copy.deepcopy(old), 'bones': copy.deepcopy(source),
+                         'skeletonAddedBones': ['stale_previous_result']}
+                with patch.object(module, 'load', return_value=object()), patch.object(module.unreal, 'Skeleton', object, create=True), patch.object(module, 'check_skeleton_extension_source_control') as check:
+                    with self.assertRaisesRegex(RuntimeError, '同名骨骼父级冲突') as error:
+                        module.validate_entry(entry)
+                    self.assertIn('ClothA；FBX 父骨：right；UE 父骨：left', str(error.exception))
+                    self.assertIn('FBX 分支（3 根）：ClothA、ClothB、ClothC', str(error.exception))
+                    self.assertIn('继续会修改已有骨的连接位置', str(error.exception))
+                    self.assertIn('其他使用它的角色可能受影响', str(error.exception))
+                    self.assertNotIn('skeletonAddedBones', entry)
+                    self.assertEqual(entry['bones'], source)
+                    self.assertEqual(entry['targetBones'], old)
+                    check.assert_not_called()
+                    # Renaming just the first joint moves the conflict to its child.
+                    entry['bones'] = [{**bone, 'name': 'Unique_' + bone['name'] if bone['name'] == 'ClothA' else bone['name'],
+                                      'parent': 'Unique_' + bone['parent'] if bone['parent'] == 'ClothA' else bone['parent']} for bone in source]
+                    with self.assertRaisesRegex(RuntimeError, 'ClothB；FBX 父骨：Unique_ClothA；UE 父骨：ClothA'):
+                        module.validate_entry(entry)
+                    # Naming the entire outfit-specific branch leaves core and old bones untouched.
+                    names = {'ClothA', 'ClothB', 'ClothC'}
+                    entry['bones'] = [{**bone, 'name': 'Unique_' + bone['name'] if bone['name'] in names else bone['name'],
+                                      'parent': 'Unique_' + bone['parent'] if bone['parent'] in names else bone['parent']} for bone in source]
+                    module.validate_entry(entry)
+                    self.assertEqual(entry['skeletonAddedBones'], ['unique_clotha', 'unique_clothb', 'unique_clothc'])
+                    self.assertEqual(entry['targetBones'], old)
+                    check.assert_called_once_with(entry)
+
     def test_final_save_checks_only_sent_objects_and_reports_failed_dependents(self):
         material = Asset('material', '/Game/Test/MI_Test.MI_Test', {})
         mesh = Asset('mesh', '/Game/Test/SK_Test.SK_Test', {})
@@ -224,6 +288,22 @@ class SuitImportTests(unittest.TestCase):
             control.query_file_states.reset_mock()
             module.check_skeleton_extension_source_control(entry)
             control.query_file_states.assert_not_called()
+
+    def test_skeleton_write_without_source_control_checks_real_file_access(self):
+        entry = {'skeletonPath': '/Game/Common/SKEL_Test'}
+        target = object()
+        control = types.SimpleNamespace(is_enabled=lambda: False)
+        paths = types.SimpleNamespace(project_content_dir=lambda: 'D:/Project/Content', convert_relative_path_to_full=lambda value: value)
+        with patch.object(module, 'load', return_value=target), patch.object(module.unreal, 'SourceControl', control, create=True), patch.object(module.unreal, 'Paths', paths, create=True), patch.object(module.EAL, 'checkout_loaded_asset', create=True) as checkout, patch.object(module.os.path, 'exists', return_value=True), patch.object(module.os, 'access', return_value=True) as access:
+            self.assertIs(module.writable_skeleton(entry), target)
+            checkout.assert_not_called()
+            access.return_value = False
+            with self.assertRaisesRegex(RuntimeError, '骨架文件只读'):
+                module.writable_skeleton(entry)
+            control.is_enabled = lambda: True
+            checkout.return_value = False
+            with self.assertRaisesRegex(RuntimeError, '无法签出'):
+                module.writable_skeleton(entry)
 
     def test_skeleton_extension_rechecks_before_any_fbx_import(self):
         entry = {'skeletonPath': '/Game/Common/SKEL_Test', 'skeletonAddedBones': ['cloth']}

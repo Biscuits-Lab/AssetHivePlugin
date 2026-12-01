@@ -1,6 +1,137 @@
 """Plan verified shared appearance changes without mutating UE during inspection."""
 import hashlib
 import json
+import re
+
+
+def _slot_identity(value):
+    value = str(value or '')
+    value = value.rsplit('/', 1)[-1].split('.')[-1] if value.startswith('/') else value
+    value = re.sub(r'^(?:MI|M)_', '', value, flags=re.I)
+    return re.sub(r'(?:SG|Material)$', '', value, flags=re.I).casefold()
+
+
+def _source_material(entry, slot):
+    handoff = entry['materialHandoff']
+    suffix = hashlib.sha256(slot.encode()).hexdigest()
+    key = entry['key'] + ':source:' + suffix[:16] + ':mi'
+    subject = re.sub(r'[^A-Za-z0-9_]', '_', entry['name'].removeprefix('SK_'))
+    label = re.sub(r'[^A-Za-z0-9_]', '_', re.sub(r'^(?:MI|M)_', '', slot, flags=re.I))[:48]
+    name = 'MI_' + subject + '_' + label + '_' + suffix[:8]
+    appearance = handoff.get('appearances', {}).get(slot) or {'color': [0.5, 0.5, 0.5], 'opacity': 1, 'emissive': [0, 0, 0], 'roughness': 1}
+    material = {'key': key, 'kind': 'material', 'name': name, 'partSlot': entry.get('partSlot', ''),
+                'targetPath': handoff['sourceMaterialRoot'] + '/' + name, 'textures': {},
+                'sourceHash': hashlib.sha256(json.dumps(appearance, sort_keys=True).encode()).hexdigest(),
+                'config': {'version': entry['config'].get('version'), 'family': entry['config'].get('family'),
+                           'parentPath': '/Game/MaterialLibrary/Character/Common/M_AssetHive_SK_Source' + ('_Transparent' if appearance.get('opacity', 1) < 1 else ''),
+                           'blockoutMaterial': appearance, 'blockoutInstanceVersion': 1, 'sourceSlotOwner': key}}
+    material['fingerprint'] = hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
+    return material
+
+
+
+
+def recover_empty_bindings(actual, saved, slot_names, material_path, verified_path):
+    """Use a valid saved binding only when that actual mesh slot is empty."""
+    result = dict(actual)
+    for slot in slot_names:
+        if result.get(slot):
+            continue
+        key = saved.get('materials', {}).get(slot)
+        path = material_path(key) if key else saved.get('externalMaterials', {}).get(slot)
+        if path:
+            path = verified_path(path)
+            if path:
+                result[slot] = path
+    return result
+
+
+def complete_imported_rig_bindings(entry, actual_slots):
+    """Reimport can retain UE section slots absent from the source FBX.
+
+    Keep their real named bindings, never infer a different material by slot
+    index or a `_Section` suffix. An empty extra slot gets its own basic MI.
+    """
+    if entry.get('materialHandoff', {}).get('version') != 2:
+        return []
+    known = set(entry.get('materials', {})) | set(entry.get('externalMaterials', {}))
+    additions = []
+    for slot, path in actual_slots.items():
+        if slot in known:
+            continue
+        if path:
+            entry.setdefault('externalMaterials', {})[slot] = path
+            origin = 'existing'
+        else:
+            material = _source_material(entry, slot)
+            additions.append(material)
+            entry.setdefault('materials', {})[slot] = material['key']
+            path, origin = material['targetPath'], 'source'
+        entry.setdefault('materialBindings', []).append({'slot': slot, 'origin': origin, 'path': path})
+        known.add(slot)
+    return additions
+
+
+def _prepare_rig(entry, planned, saved_entry, material_path):
+    """Names identify bindings; the rig owns geometry, slot count and ordering."""
+    handoff = entry['materialHandoff']
+    static_key = entry['key'].replace(':skeletalMesh:', ':staticMesh:')
+    static = saved_entry(static_key, handoff.get('staticTargetPath')) or planned.get(static_key) or {}
+    saved = saved_entry(entry['key'], entry.get('targetPath')) or {}
+    def bindings(source):
+        rows = {slot: ('external', path) for slot, path in source.get('externalMaterials', {}).items() if path}
+        rows.update({slot: ('managed', key) for slot, key in source.get('materials', {}).items() if key})
+        return rows
+    static_bindings = bindings(static)
+    # A material's own name is useful when the artist renamed the visible slot.
+    def match(slot):
+        identity = _slot_identity(slot)
+        candidates = {binding for name, binding in static_bindings.items()
+                      if _slot_identity(name) == identity or _slot_identity(
+                          material_path(binding[1]) if binding[0] == 'managed' else binding[1]) == identity}
+        return next(iter(candidates)) if len(candidates) == 1 else None
+    original = bindings(entry)
+    old = bindings(saved)
+    slots = list(handoff.get('slots', []))
+    # When only materials change, keep UE-only slots/geometry. A new FBX is the
+    # rigger's new delivery and is allowed to remove obsolete slots.
+    if saved.get('sourceHash') and saved['sourceHash'] == entry.get('sourceHash'):
+        slots = list(dict.fromkeys(slots + list(saved.get('slotNames', [])) + list(old)))
+    explicit = set(handoff.get('explicitSlots', []))
+    entry['materials'], entry['externalMaterials'], entry['unresolvedMaterials'] = {}, {}, []
+    entry['adoptStaticMaterials'] = True
+    entry['materialBindings'] = []
+    additions = []
+    roles = entry.get('heroSharedRoles', {})
+    for slot in slots:
+        binding = original.get(slot) if slot in explicit else match(slot)
+        origin = 'selected' if slot in explicit and binding else 'static' if binding else ''
+        if not binding:
+            binding = original.get(slot)
+            origin = 'library' if binding else ''
+        if not binding and slot in roles:
+            entry['materialBindings'].append({'slot': slot, 'origin': 'shared'})
+            continue
+        if not binding and slot not in explicit:
+            binding = old.get(slot)
+            origin = 'existing' if binding else ''
+            if binding:
+                owned = _source_material(entry, slot)
+                own_path = material_path(owned['key']) or owned['targetPath']
+                if binding == ('managed', owned['key']) or (binding[0] == 'external' and binding[1].split('.')[0].casefold() == own_path.split('.')[0].casefold()):
+                    # Keep our generated MI managed on later sends. Converting
+                    # it into an external reference would lose FBX edits and
+                    # report a change on an otherwise identical second send.
+                    binding = None
+        if not binding:
+            material = _source_material(entry, slot)
+            additions.append(material)
+            binding, origin = ('managed', material['key']), 'source'
+        destination = 'materials' if binding[0] == 'managed' else 'externalMaterials'
+        entry[destination][slot] = binding[1]
+        entry['materialBindings'].append({'slot': slot, 'origin': origin,
+                                         'path': material['targetPath'] if origin == 'source' else material_path(binding[1]) if binding[0] == 'managed' else binding[1]})
+    return additions
 
 
 def prepare(job, saved_entry, material_path, geometry_matches):
@@ -11,6 +142,9 @@ def prepare(job, saved_entry, material_path, geometry_matches):
         planned_materials = {item['key']: item for item in suit['entries'] if item.get('kind') == 'material'}
         for entry in list(suit['entries']):
             if entry.get('kind') != 'skeletalMesh' or not entry.get('materialHandoff'):
+                continue
+            if entry['materialHandoff'].get('version') == 2:
+                additions.extend(_prepare_rig(entry, planned_entries, saved_entry, material_path))
                 continue
             requested_blockout = entry.get('config', {}).get('materialMode') == 'blockout'
             static_key = entry['key'].replace(':skeletalMesh:', ':staticMesh:')

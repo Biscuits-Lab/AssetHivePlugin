@@ -245,6 +245,8 @@ def check_existing_mesh_slots(obj, entry, previous):
     if entry.get('kind') != 'skeletalMesh' or not same_mesh_source(receipt(obj, previous), entry):
         return
     config = entry.get('config', {})
+    if entry.get('materialHandoff', {}).get('version') == 2:
+        return  # The name-based handoff already includes unchanged UE-only slots.
     if config.get('materialMode') == 'blockout' and config.get('blockoutFallback') or config.get('deferMaterials'):
         return
     known = set(entry.get('materials', {})) | set(entry.get('externalMaterials', {}))
@@ -596,6 +598,9 @@ def configure_emissive_instance(obj, entry, previous):
 
 
 def current_material_values(obj, entry):
+    if entry.get('config', {}).get('sourceSlotOwner'):
+        import assethive_rig_material
+        return {'parent': '', 'textures': {}, 'blockout': assethive_rig_material.values(obj)}
     if 'blockoutMaterial' in entry.get('config', {}) and isinstance(obj, (unreal.Material, unreal.MaterialInstanceConstant)):
         import assethive_blockout
         return {'parent': '', 'textures': {}, 'blockout': assethive_blockout.values(obj)}
@@ -671,7 +676,7 @@ def resolve_hero_shared_materials(entry):
 
 def check_skeleton_extension_source_control(entry):
     """Read-only check, used during inspection and again immediately before import."""
-    if not entry.get('skeletonAddedBones'):
+    if not entry.get('skeletonAddedBones') and not entry.get('skeletonParentChanges'):
         return
     path = entry['skeletonPath'].split('.', 1)[0]
     control = getattr(unreal, 'SourceControl', None)
@@ -741,13 +746,21 @@ def validate_entry(entry, deleted_owners=()):
             raise RuntimeError('指定的共享材质不存在或类型不正确：' + path)
     if entry['kind'] != 'material' and not os.path.isfile(entry.get('sourcePath', '')):
         raise RuntimeError('Managed source missing: ' + entry.get('sourcePath', ''))
-    if entry.get('retainedAuxiliarySlots'):
+    if entry.get('retainedAuxiliarySlots') and entry.get('materialHandoff', {}).get('version') != 2:
         existing = load(entry['targetPath'])
         if not existing or not same_mesh_source(receipt(existing), entry):
             raise RuntimeError('UE 中的布料代理体已保留；当前新 FBX 不包含它，请上传包含代理体的完整 SK 后更新：' + ', '.join(entry['retainedAuxiliarySlots']))
     if entry['kind'] == 'skeletalMesh':
+        # A recheck may use the same entry after the source or target changed.
+        # Do not retain a previously accepted extension count on a failed check.
+        entry.pop('skeletonAddedBones', None)
+        entry.pop('skeletonParentChanges', None)
+        entry.pop('skeletonConflict', None)
         owned = owned_skeleton_entry(entry)
         skeleton = validate_weapon_helper(entry, entry.get('skeletonPath', ''), entry['key'] + ':skeleton', unreal.Skeleton, deleted_owners) if owned else load(entry.get('skeletonPath'))
+        catalog = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
+        if skeleton and catalog and hasattr(catalog, 'get_link_skeleton_bones'):
+            entry['targetBones'] = json.loads(catalog.get_link_skeleton_bones(skeleton))
         if not owned and not isinstance(skeleton, unreal.Skeleton):
             raise RuntimeError('请指定有效的已有 Skeleton；此 SK 暂不导入')
         if weapon_physics_enabled(entry):
@@ -784,22 +797,57 @@ def validate_entry(entry, deleted_owners=()):
                 parent = target[parent]
             return not parent
         incompatible = [bone for bone in incoming if not parent_matches(bone)]
+        parent_conflicts = [bone for bone in incompatible if bone['name'] in target]
+        if parent_conflicts:
+            import assethive_skeleton_policy
+            proposal = assethive_skeleton_policy.conflict(entry, incoming, target, parent_conflicts)
+            entry['skeletonConflict'] = proposal
+            if proposal['confirmed'] and all(bone in parent_conflicts for bone in incompatible):
+                library = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
+                if not library or not hasattr(library, 'merge_confirmed_skeleton_hierarchy'):
+                    raise RuntimeError('请更新 UE 插件并重启，当前插件还不能执行你确认的骨架修改。')
+                entry['skeletonParentChanges'] = proposal['changes']
+                incompatible = []
         if not incoming or ((not owned or skeleton) and (not target or incompatible)):
             details = []
+            source_names = {imported_bone_name(bone['name']): bone['name'] for bone in entry.get('bones', [])}
+            target_names = {bone['name'].lower(): bone['name'] for bone in entry.get('targetBones', [])}
+            children = {}
+            for bone in incoming:
+                children.setdefault(bone['parent'], []).append(bone['name'])
             for bone in incompatible[:8]:
-                parent = (target[bone['name']] or '根节点') if bone['name'] in target else '目标骨架中没有此骨骼，新增分支未接到已有骨骼'
-                details.append(bone['name'] + '；FBX 父骨：' + (bone['parent'] or '根节点') + '；UE 父骨：' + parent)
+                parent = (target_names.get(target[bone['name']], target[bone['name']]) or '根节点') if bone['name'] in target else '目标骨架中没有此骨骼，新增分支未接到已有骨骼'
+                details.append(source_names.get(bone['name'], bone['name']) + '；FBX 父骨：' + (source_names.get(bone['parent'], bone['parent']) or '根节点') + '；UE 父骨：' + parent)
+                if bone in parent_conflicts:
+                    branch, seen = [bone['name']], {bone['name']}
+                    for name in branch:
+                        for child in children.get(name, []):
+                            if child not in seen:
+                                seen.add(child)
+                                branch.append(child)
+                    details.append('FBX 分支（' + str(len(branch)) + ' 根）：'
+                                   + '、'.join(source_names.get(name, name) for name in branch[:12])
+                                   + ('…' if len(branch) > 12 else ''))
             if not incoming:
                 details.append('FBX 中没有可检查的骨骼')
             elif not target:
                 details.append('目标 Skeleton 没有可检查的骨骼')
-            raise RuntimeError('FBX 骨骼名称/父子层级与目标 Skeleton 不兼容：\n' + '\n'.join(details)
-                               + '\n目标骨架：' + entry.get('skeletonPath', '') + '；请由绑定人员确认，不修改共享骨架')
+            if parent_conflicts:
+                details.append('新骨与已有骨重名。继续会修改已有骨的连接位置，不会新增第二根；其他使用它的角色可能受影响。请确认修改，或返回选择其他骨架/调整文件。')
+            raise RuntimeError(('同名骨骼父级冲突：\n' if parent_conflicts else 'FBX 骨骼名称/父子层级与目标 Skeleton 不兼容：\n') + '\n'.join(details)
+                               + '\n模型：' + entry.get('name', entry.get('key', ''))
+                               + '\n源文件：' + entry.get('sourcePath', '')
+                               + '\n目标骨架：' + entry.get('skeletonPath', '')
+                               + '\n检查没有修改 FBX 或公共骨架。新增且不重名的辅助分支仍可正常加入。')
         entry['skeletonAddedBones'] = [bone['name'] for bone in incoming if bone['name'] not in target] if target else []
         check_skeleton_extension_source_control(entry)
     if entry['kind'] == 'texture' and entry['channel'] == 'N' and entry['config'].get('normalFormat', '').lower() not in ('directx', 'opengl', 'dx', 'gl'):
         raise RuntimeError('请确认法线格式 DirectX / OpenGL')
     if entry['kind'] == 'material':
+        if config.get('sourceSlotOwner'):
+            import assethive_rig_material
+            assethive_rig_material.validate(config['blockoutMaterial'])
+            return
         if 'blockoutMaterial' in config:
             import assethive_blockout
             assethive_blockout.validate(config['blockoutMaterial'])
@@ -945,17 +993,25 @@ def inspect(job):
         if not obj or str(EAL.get_metadata_tag(obj, KEY)) not in ('', key):
             return None
         saved = receipt(obj, previous)
-        if saved.get('key') != key:
+        if saved.get('key') != key and not isinstance(obj, (unreal.StaticMesh, unreal.SkeletalMesh)):
             return None
-        if saved.get('kind') == 'staticMesh':
+        if isinstance(obj, (unreal.StaticMesh, unreal.SkeletalMesh)):
             # Resolve the actual material references, including on a teammate's
             # machine where the local Saved registry has never existed.
             saved = dict(saved)
+            saved['kind'] = 'skeletalMesh' if isinstance(obj, unreal.SkeletalMesh) else 'staticMesh'
             saved['path'] = object_path(obj)
+            slots = obj.get_editor_property('materials' if isinstance(obj, unreal.SkeletalMesh) else 'static_materials')
+            saved['slotNames'] = [slot_name(slot) for slot in slots]
+            def verified_material_path(path):
+                material = load(path)
+                return object_path(material) if isinstance(material, unreal.MaterialInterface) else ''
+            saved['externalMaterials'] = assethive_material_handoff.recover_empty_bindings(
+                {slot_name(slot): object_path(slot.material_interface) for slot in slots if slot.material_interface},
+                saved, saved['slotNames'],
+                lambda key: records.get(key, {}).get('path') or planned.get(key, {}).get('targetPath'),
+                verified_material_path)
             saved['materials'] = {}
-            saved['externalMaterials'] = {
-                slot_name(slot): object_path(slot.material_interface)
-                for slot in obj.get_editor_property('static_materials') if slot.material_interface}
         return saved
     def material_geometry_matches(entry, static):
         library = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
@@ -1122,6 +1178,8 @@ def inspect(job):
                 row.update(status='missing', action='restore', message='UE 中已缺失：选择补回或跳过本次')
         except Exception as error:
             row.update(status='blocked', message=str(error))
+            if entry.get('skeletonConflict') and not entry['skeletonConflict']['confirmed']:
+                row['status'] = 'confirmation'
         if entry.get('associationMergePaths'):
             row['sharedMergePaths'] = entry['associationMergePaths']
             if row['action'] == 'unchanged':
@@ -1130,6 +1188,11 @@ def inspect(job):
         row['effectiveUnresolvedMaterials'] = entry.get('unresolvedMaterials', [])
         row['effectiveExternalMaterials'] = entry.get('externalMaterials', {})
         if entry.get('kind') == 'skeletalMesh':
+            if entry.get('skeletonParentChanges') and row['action'] == 'unchanged':
+                row['action'] = 'updated'
+            row['materialBindings'] = entry.get('materialBindings', [])
+            if entry.get('skeletonConflict'):
+                row['skeletonConflict'] = entry['skeletonConflict']
             row['skeletonPath'] = entry.get('skeletonPath', '')
             row['skeletonAddedBones'] = entry.get('skeletonAddedBones', [])
             row['submissionWarnings'] = skeleton_submission_warnings(entry, skeleton_warnings)
@@ -1396,14 +1459,41 @@ def apply_model_lods(obj, entry, previous=None):
     return report
 
 
+def writable_skeleton(entry):
+    target = load(entry['skeletonPath'])
+    if not target:
+        raise RuntimeError('无法读取目标骨架：' + entry['skeletonPath'])
+    control = getattr(unreal, 'SourceControl', None)
+    if control and control.is_enabled():
+        if not EAL.checkout_loaded_asset(target):
+            raise RuntimeError('无法签出待扩展的骨架：' + entry['skeletonPath'])
+    else:
+        path = entry['skeletonPath'].split('.', 1)[0]
+        filename = os.path.join(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_content_dir()), path[len('/Game/'):] + '.uasset')
+        if os.path.exists(filename) and not os.access(filename, os.W_OK):
+            raise RuntimeError('骨架文件只读，无法保存修改：' + filename)
+    return target
+
+
 def import_file(entry, destination):
     check_skeleton_extension_source_control(entry)
-    if entry.get('skeletonAddedBones'):
+    if entry.get('skeletonAddedBones') or entry.get('skeletonParentChanges'):
         # Only confirmed imports may extend a shared skeleton. Check out before
         # FBX import mutates it; inspect never writes or checks anything out.
-        target_skeleton = load(entry['skeletonPath'])
-        if not target_skeleton or not EAL.checkout_loaded_asset(target_skeleton):
-            raise RuntimeError('无法签出待扩展的骨架：' + entry['skeletonPath'])
+        target_skeleton = writable_skeleton(entry)
+    if entry.get('skeletonParentChanges'):
+        # Parse privately, without the live skeleton, before changing it. Native
+        # code checks every actual parent against the exact approved changes.
+        library = unreal.AssetHiveModelCatalogLibrary
+        parsed = library.parse_link_mesh_source(unreal.SkeletalMesh(), entry['sourcePath'])
+        try:
+            if not parsed or not library.merge_confirmed_skeleton_hierarchy(parsed, target_skeleton, json.dumps(entry['skeletonParentChanges'])):
+                raise RuntimeError('骨架更新未完成。请重新检查当前骨架与 FBX 的挂接位置，再确认发送。')
+            if not EAL.save_loaded_asset(target_skeleton, only_if_is_dirty=True):
+                raise RuntimeError('骨架修改未能保存：' + entry['skeletonPath'] + '。请检查 P4 签出和文件写入权限。')
+        finally:
+            if parsed:
+                library.release_link_mesh_source(parsed)
     directory, name = destination.rsplit('/', 1)
     task = unreal.AssetImportTask()
     task.filename = entry['sourcePath']
@@ -1496,7 +1586,7 @@ def import_file(entry, destination):
                 raise RuntimeError('已有骨架与模型不兼容，未修改共享骨架')
         if skeleton != load(entry['skeletonPath']):
             raise RuntimeError('导入后的 Skeleton 不符合目标')
-        if entry.get('skeletonAddedBones'):
+        if entry.get('skeletonAddedBones') or entry.get('skeletonParentChanges'):
             actual = json.loads(unreal.AssetHiveModelCatalogLibrary.get_link_skeleton_bones(skeleton))
             names = {bone['name'].lower() for bone in actual}
             if any(name not in names for name in entry['skeletonAddedBones']):
@@ -1569,6 +1659,40 @@ def configure_hair_instance(obj, entry, previous):
         MEL.set_material_instance_scalar_parameter_value(obj, 'ISEdgeMask', 0.0)
 
 
+
+def complete_rig_import_materials(obj, entry, previous, records, by_key, resolved, rows, asset_id):
+    """Finish bindings against the slots UE actually kept after reimport."""
+    if entry.get('materialHandoff', {}).get('version') != 2:
+        return
+    import assethive_material_handoff
+    import assethive_rig_material
+    actual = {}
+    for slot in obj.get_editor_property('materials'):
+        name = mapped_slot_name(slot_name(slot), entry)
+        material = previous.get(slot_name(slot)) or slot.material_interface
+        actual[name] = object_path(material) if material and not is_default_mesh_material(material) else ''
+    for material in assethive_material_handoff.complete_imported_rig_bindings(entry, actual):
+        key, path = material['key'], material['targetPath']
+        row = {'assetId': asset_id, 'key': key, 'name': material['name'], 'kind': 'material',
+               'targetPath': path, 'action': 'added', 'status': 'failed'}
+        rows.append(row)
+        by_key[key] = material
+        try:
+            current = load(path)
+            if current and str(EAL.get_metadata_tag(current, KEY)) != key:
+                raise RuntimeError('SK 基础材质位置已被其他资源占用：' + path)
+            current = assethive_rig_material.apply(current, path, material['config']['blockoutMaterial'])
+            saved = {**material, 'appliedMaterial': current_material_values(current, material), 'materialBindingVersion': 1}
+            save(current, saved)
+            resolved[key] = current
+            records[key] = {**saved, 'path': object_path(current), 'assetId': asset_id}
+            write_registry(records)
+            row.update(status='success', path=object_path(current))
+        except Exception as error:
+            row['message'] = str(error)
+            raise
+
+
 def source_control_issue():
     control = getattr(unreal, 'SourceControl', None)
     if control and control.is_enabled() and not control.is_available():
@@ -1582,6 +1706,11 @@ def apply_job(job):
     timings = {'inspectMs': round((time.perf_counter() - started) * 1000), 'hashMs': 0, 'importMs': 0, 'textureSettingsMs': 0, 'saveMs': 0, 'registryMs': 0}
     if checked['inspectToken'] != job.get('inspectToken'):
         raise RuntimeError('UE 状态在检查后变化，请重新检查')
+    if any(row['status'] == 'confirmation' and job.get('decisions', {}).get(row['key']) != 'skip' for row in checked['entries']):
+        raise RuntimeError('骨架修改尚未确认，未开始发送。')
+    import assethive_skeleton_policy
+    assethive_skeleton_policy.validate_batch([entry for suit in job['suits'] for entry in suit['entries']
+                                             if job.get('decisions', {}).get(entry['key']) != 'skip'])
     if any(row['action'] not in ('unchanged', 'retained') and job.get('decisions', {}).get(row['key']) != 'skip'
            and row['status'] != 'blocked' for row in checked['entries']):
         issue = source_control_issue()
@@ -1601,6 +1730,7 @@ def apply_job(job):
     by_key = {entry['key']: entry for suit in job['suits'] for entry in suit['entries']}
     suit_by_key = {entry['key']: suit for suit in job['suits'] for entry in suit['entries']}
     resolved = {}
+    supplemental_rows = []
     pending_count = sum(row['action'] not in ('unchanged', 'retained') for row in checked['entries'])
     families = {asset.get('family', 'suit') for asset in job['suits']}
     labels = {'suit': '套装', 'weapon': '武器', 'monster': '怪物', 'npc': 'NPC', 'hair': '头发', 'face': '脸部', 'item': '玩法物件'}
@@ -1662,8 +1792,12 @@ def apply_job(job):
                             import_data.scripted_add_filename(entry['sourcePath'], 0, '')
                 elif entry['kind'] == 'material' and 'blockoutMaterial' in entry.get('config', {}):
                     if decision != 'keepUE':
-                        import assethive_blockout
-                        obj = assethive_blockout.apply(obj, destination, entry['config']['blockoutMaterial'])
+                        if entry['config'].get('sourceSlotOwner'):
+                            import assethive_rig_material
+                            obj = assethive_rig_material.apply(obj, destination, entry['config']['blockoutMaterial'])
+                        else:
+                            import assethive_blockout
+                            obj = assethive_blockout.apply(obj, destination, entry['config']['blockoutMaterial'])
                 elif entry['kind'] == 'material':
                     parent = item_parent(entry) if item_material_entry(entry) else weapon_parent(entry) if weapon_material_entry(entry) else monster_parent(entry) if monster_material_entry(entry) else load(entry['config']['parentPath'])
                     if not obj:
@@ -1715,6 +1849,8 @@ def apply_job(job):
                     if actual != entry['sourceHash']:
                         raise RuntimeError('管理文件内容变化，请重新检查')
                     old_materials = {}
+                    prior_rig_bindings = ({slot_name(slot): slot.material_interface for slot in obj.get_editor_property('materials')}
+                                          if obj and entry['kind'] == 'skeletalMesh' else {})
                     if obj and receipt(obj, records.get(key)) and entry['kind'] in ('staticMesh', 'skeletalMesh'):
                         slots = obj.get_editor_property('static_materials' if entry['kind'] == 'staticMesh' else 'materials')
                         old_materials = {str(slot.material_slot_name): slot.material_interface for slot in slots}
@@ -1724,7 +1860,7 @@ def apply_job(job):
                         stage = time.perf_counter()
                         # Keep base geometry/skin for appearance and LOD-only updates.
                         prior = receipt(obj, records.get(key)) if obj else {}
-                        lod_only = bool(obj and same_mesh_source(prior, entry))
+                        lod_only = bool(obj and same_mesh_source(prior, entry) and not entry.get('skeletonParentChanges'))
                         reset = bool(obj and entry['kind'] in ('staticMesh', 'skeletalMesh') and lod_reset_pending(obj, entry))
                         if reset:
                             reset_model_lods(obj, entry)
@@ -1748,6 +1884,11 @@ def apply_job(job):
                             apply_texture(obj, entry)
                             timings['textureSettingsMs'] += round((time.perf_counter() - stage) * 1000)
                     elif entry['kind'] in ('staticMesh', 'skeletalMesh'):
+                        if entry['kind'] == 'skeletalMesh':
+                            complete_rig_import_materials(obj, entry, prior_rig_bindings, records, by_key, resolved, supplemental_rows, row['assetId'])
+                            row['materialBindings'] = entry.get('materialBindings', [])
+                            row['effectiveExternalMaterials'] = entry.get('externalMaterials', {})
+                            row['effectiveDependencies'] = sorted(set(entry.get('materials', {}).values()))
                         prop = 'static_materials' if entry['kind'] == 'staticMesh' else 'materials'
                         slots = obj.get_editor_property(prop)
                         for index, slot in enumerate(slots):
@@ -1776,7 +1917,7 @@ def apply_job(job):
                     synchronize_owned_helpers(entry, obj)
                 if entry['kind'] in ('staticMesh', 'skeletalMesh'):
                     verify_lod_report(entry, lod_policy_report(obj, entry))
-                saved = {field: value for field, value in entry.items() if field not in ('bones', 'targetBones')}
+                saved = {field: value for field, value in entry.items() if field not in ('bones', 'targetBones', 'skeletonHierarchyApproval', 'skeletonParentChanges', 'skeletonConflict')}
                 if records.get(key, {}).get('linkRevision'):
                     saved['linkRevision'] = records[key]['linkRevision']
                 if entry['kind'] == 'material':
@@ -1845,6 +1986,7 @@ def apply_job(job):
             except Exception as error:
                 row.update(status='failed', message=str(error))
                 unreal.log_error('AssetHive Suit: ' + traceback.format_exc())
+    checked['entries'].extend(supplemental_rows)
     ensure_job_saved(checked['entries'], resolved, by_key)
     # Old Blockout materials remain for manual cleanup; never scan/delete them here.
     timings['totalMs'] = round((time.perf_counter() - started) * 1000)
@@ -1855,7 +1997,7 @@ def apply_job(job):
 
 def suit_status(job):
     if job.get('capabilityProbe'):
-        capabilities = ['characterStatusV2', 'characterLinkOnlyV1', 'characterLodResetV2', 'characterBlockoutV1', 'characterBlockoutInstancesV2', 'characterShadingMaskV1', 'characterMaterialHandoffV1', 'characterAssociationSyncV1', 'characterPathAssociationV1', 'characterSharedReferencesV1']
+        capabilities = ['characterStatusV2', 'characterLinkOnlyV1', 'characterLodResetV2', 'characterBlockoutV1', 'characterBlockoutInstancesV2', 'characterShadingMaskV1', 'characterMaterialHandoffV1', 'characterMaterialHandoffV2', 'characterAssociationSyncV1', 'characterPathAssociationV1', 'characterSharedReferencesV1']
         library = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
         if library and hasattr(library, 'query_character_status_assets'):
             capabilities.append('characterStatusV3')
