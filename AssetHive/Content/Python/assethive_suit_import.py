@@ -1857,36 +1857,46 @@ def suit_status(job):
     if job.get('capabilityProbe'):
         capabilities = ['characterStatusV2', 'characterLinkOnlyV1', 'characterLodResetV2', 'characterBlockoutV1', 'characterBlockoutInstancesV2', 'characterShadingMaskV1', 'characterMaterialHandoffV1', 'characterAssociationSyncV1', 'characterPathAssociationV1', 'characterSharedReferencesV1']
         library = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
+        if library and hasattr(library, 'query_character_status_assets'):
+            capabilities.append('characterStatusV3')
         if library and all(hasattr(library, name) for name in ('parse_link_mesh_source', 'release_link_mesh_source', 'reimport_linked_model', 'get_link_skeleton_bones', 'verify_groom_source', 'copy_groom_import_options')):
             capabilities.append('characterLinkOnlyV2')
         return {'entries': [], 'capabilities': capabilities}
-    ids = {suit['assetId'] for suit in job.get('suits', [])}
-    records = {key: value for key, value in read_registry().items() if value.get('assetId') in ids}
-    # Local registry files can be absent in another checkout/version of the same
-    # project. The library's last known paths must still be checked explicitly.
+    library = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
+    if not library or not hasattr(library, 'query_character_status_assets'):
+        raise RuntimeError('请更新 AssetHive 插件并重启编辑器，以使用轻量资源状态检查')
+    registered = read_registry()
+    records = {}
+    # 显式请求的共享 key 可以属于其他资产；不以当前主体前缀过滤或修改真实归属。
+    # 无桌面回执时仅查询 UE 已登记记录，不从导出规则猜测身份。
     for suit in job.get('suits', []):
+        if not suit.get('entries'):
+            records.update({key: value for key, value in registered.items() if value.get('assetId') == suit['assetId']})
         for entry in suit.get('entries', []):
             key = entry.get('key', '')
-            if key.startswith(suit['assetId'] + ':') and entry.get('path', '').startswith('/Game/'):
-                records.setdefault(key, {**entry, 'assetId': suit['assetId']})
-    found = {}
-    unlinked = {}
-    missing = []
+            if key:
+                records[key] = {**entry, 'assetId': suit['assetId'], **registered.get(key, {})}
+    if not records:
+        return {'entries': []}
+    snapshot = json.loads(library.query_character_status_assets(list(records), list({value.get('path', '') for value in records.values()})))
+    if snapshot.get('error'):
+        raise RuntimeError(snapshot['error'])
+    by_key, by_path = {}, {}
+    for row in snapshot['assets']:
+        by_key.setdefault(row['key'], []).append(row['path'])
+        by_path[row['path'].split('.')[0].lower()] = row
+    rows = []
     for key, value in records.items():
-        obj = load(value.get('path'))
-        if obj and (str(EAL.get_metadata_tag(obj, KEY)) == key or value.get('linkOnly') and not str(EAL.get_metadata_tag(obj, KEY)) and same_ue_package(value.get('path'), object_path(obj))):
-            found[key] = [obj]
-        else:
-            if obj:
-                unlinked[key] = obj
-            missing.append(key)
-    if missing:
-        found.update(owned_objects(missing))
-    return {'entries': [{'key': key, 'assetId': value['assetId'],
-                         'present': bool(found.get(key) or unlinked.get(key)),
-                         'associationPending': len(found.get(key, [])) > 1 or not found.get(key) and key in unlinked,
-                         'path': object_path(found[key][0]) if len(found.get(key, [])) == 1 else object_path(unlinked[key]) if key in unlinked and not found.get(key) else ''}
-                        for key, value in records.items()]}
+        found = by_key.get(key, [])
+        known = by_path.get(str(value.get('path') or '').split('.')[0].lower())
+        if not found and known and value.get('linkOnly') and not known['key']:
+            found = [known['path']]
+        rows.append({'key': key, 'assetId': value['assetId'], 'kind': value.get('kind', ''),
+                     'name': value.get('name', ''), 'partSlot': value.get('partSlot', ''),
+                     'present': bool(found or known),
+                     'associationPending': len(found) > 1 or bool(not found and known),
+                     'path': found[0] if len(found) == 1 else known['path'] if known and not found else ''})
+    return {'entries': rows}
 
 
 def run_job_file(input_path, output_path):

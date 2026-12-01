@@ -51,7 +51,9 @@ TSharedRef<FJsonObject> AssetHiveSuitImport::Run(const TSharedRef<FJsonObject>& 
     const FString Input = Base + TEXT(".request.json");
     const FString Output = Base + TEXT(".result.json");
     const TArray<TSharedPtr<FJsonValue>>* Suits = nullptr;
-    if (Job->TryGetArrayField(TEXT("suits"), Suits))
+	FString Phase;
+	Job->TryGetStringField(TEXT("phase"), Phase);
+	if (Phase != TEXT("status") && Job->TryGetArrayField(TEXT("suits"), Suits))
     for (const auto& SuitValue : *Suits)
     {
         const auto Suit = SuitValue->AsObject();
@@ -64,7 +66,7 @@ TSharedRef<FJsonObject> AssetHiveSuitImport::Run(const TSharedRef<FJsonObject>& 
             if (!Entry.IsValid() || !Entry->TryGetStringField(TEXT("kind"), Kind) || Kind != TEXT("skeletalMesh")) continue;
             Entry->TryGetStringField(TEXT("skeletonPath"), SkeletonPath);
             TArray<TSharedPtr<FJsonValue>> BoneRows;
-            if (USkeleton* Skeleton = LoadObject<USkeleton>(nullptr, *SkeletonPath))
+			if (USkeleton* Skeleton = SkeletonPath.IsEmpty() ? nullptr : LoadObject<USkeleton>(nullptr, *SkeletonPath))
             {
                 const auto& Reference = Skeleton->GetReferenceSkeleton();
                 for (int32 Index = 0; Index < Reference.GetNum(); ++Index)

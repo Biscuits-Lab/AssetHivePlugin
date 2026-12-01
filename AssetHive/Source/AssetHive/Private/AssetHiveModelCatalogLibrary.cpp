@@ -19,6 +19,56 @@
 #include "Subsystems/EditorAssetSubsystem.h"
 #include "HAL/FileManager.h"
 
+FString UAssetHiveModelCatalogLibrary::QueryCharacterStatusAssets(const TArray<FString>& Keys, const TArray<FString>& Paths)
+{
+	check(IsInGameThread());
+	IAssetRegistry& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
+	const auto Result = MakeShared<FJsonObject>();
+	TArray<TSharedPtr<FJsonValue>> Rows;
+	if (Registry.IsLoadingAssets())
+	{
+		// 注册表尚未收集完整时不能把未发现当作删除；桌面端保留原回执并退避。
+		Result->SetStringField(TEXT("error"), TEXT("UE 资产注册表正在加载，资源状态暂未核验"));
+	}
+	else
+	{
+		const FName IdentityTag(TEXT("AssetHive.SuitKey"));
+		TMultiMap<FName, FString> Tags;
+		for (const FString& Key : Keys)
+		{
+			if (!Key.IsEmpty()) Tags.Add(IdentityTag, Key);
+		}
+		TArray<FAssetData> Assets;
+		// 原生标签索引保留移动/复制后的身份发现，避免逐资产向 Python 展开整个 /Game。
+		if (Tags.Num() > 0) Registry.GetAssetsByTagValues(Tags, Assets);
+		for (const FString& Path : Paths)
+		{
+			if (!Path.StartsWith(TEXT("/Game/"))) continue;
+			const FString ObjectPath = Path.Contains(TEXT(".")) ? Path : Path + TEXT(".") + FPackageName::GetLongPackageAssetName(Path);
+			const FAssetData Data = Registry.GetAssetByObjectPath(FSoftObjectPath(ObjectPath));
+			if (Data.IsValid()) Assets.Add(Data);
+		}
+		TSet<FString> Seen;
+		for (const FAssetData& Data : Assets)
+		{
+			if (!Data.IsValid() || Data.IsRedirector()) continue;
+			const FString ObjectPath = Data.GetSoftObjectPath().ToString();
+			if (!ObjectPath.StartsWith(TEXT("/Game/")) || Seen.Contains(ObjectPath)) continue;
+			Seen.Add(ObjectPath);
+			const auto Row = MakeShared<FJsonObject>();
+			FString Key;
+			Data.GetTagValue(IdentityTag, Key);
+			Row->SetStringField(TEXT("key"), Key);
+			Row->SetStringField(TEXT("path"), ObjectPath);
+			Rows.Add(MakeShared<FJsonValueObject>(Row));
+		}
+	}
+	Result->SetArrayField(TEXT("assets"), Rows);
+	FString Json;
+	FJsonSerializer::Serialize(Result, TJsonWriterFactory<>::Create(&Json));
+	return Json;
+}
+
 bool UAssetHiveModelCatalogLibrary::AssignExistingSkeleton(USkeletalMesh* Model, USkeleton* Skeleton, bool bAllowCompatibleExtensions)
 {
     if (!Model || !Skeleton) return false;

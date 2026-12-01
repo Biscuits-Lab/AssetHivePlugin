@@ -1840,6 +1840,12 @@ struct FEnvironmentAssetProfile {
   bool bTemp = false;
 };
 
+static void ApplyMaskMaterialMode(FEnvironmentAssetProfile& Profile) {
+  // 通道组只切换材质流程；分类目录、对象命名与第三方 ID 规则保持原样。
+  Profile.bMask = true;
+  Profile.bBaseFamily = false;
+}
+
 static bool IsThirdPartyAsset(const TArray<FString> &Tags);
 
 static FEnvironmentAssetProfile ResolveEnvironmentAssetProfile(
@@ -7841,14 +7847,49 @@ CreateEnvironmentAssetMaterialInstance(
   AssetHiveThumbnailRefresh::Queue(MaterialInstance);
   return MaterialInstance;
 }
+// 分辨率由每个 Surface 自己携带；旧客户端只发 job 档位时仍归入 1K/2K 分支。
+static FString ResolveSurfaceResolution(const TSharedPtr<FJsonObject>& Asset,
+	const TSharedPtr<FJsonObject>& Job) {
+	FString Resolution;
+	if (!Asset->TryGetStringField(TEXT("surfaceResolution"), Resolution)) {
+		Job->TryGetStringField(TEXT("resolution"), Resolution);
+	}
+	return Resolution.TrimStartAndEnd().Equals(TEXT("1K"), ESearchCase::IgnoreCase)
+		? TEXT("1K") : TEXT("2K");
+}
+
+static FString WithSurfaceResolutionSuffix(FString Name, const FString& Resolution) {
+	for (const TCHAR* Suffix : {TEXT("_1K"), TEXT("_2K"), TEXT("_4K"), TEXT("_8K")}) {
+		if (Name.EndsWith(Suffix, ESearchCase::IgnoreCase)) {
+			Name.LeftChopInline(3);
+			break;
+		}
+	}
+	return Name + TEXT("_") + Resolution;
+}
+
+static void ApplySurfaceResolution(UTexture* Texture, const FString& Resolution) {
+	// VT 与父材质采样类型必须一致，不跟随全局自动导入开关或源文件大小。
+	Texture->MaxTextureSize = Resolution == TEXT("1K") ? 1024 : 2048;
+	Texture->VirtualTextureStreaming = Resolution == TEXT("2K");
+	Texture->MipGenSettings = TMGS_FromTextureGroup;
+}
+
+static FString GetSurfaceParentPath(const FString& Resolution) {
+	return Resolution == TEXT("1K")
+		? TEXT("/Game/MaterialLibrary/Environment/MI_Tiling/MI_Env_Tiling_Simple.MI_Env_Tiling_Simple")
+		: UAssetHiveSettings::GetSurfaceParentMaterialPath();
+}
+
 static UMaterialInterface *LoadSurfaceMaterialParent(
-    const TArray<UTexture *> &Textures) {
+    const TArray<UTexture *> &Textures, const FString& Resolution) {
+  const FString ParentPath = GetSurfaceParentPath(Resolution);
   UMaterialInterface *ParentMaterial =
-      UAssetHiveSettings::GetSurfaceParentMaterial();
+      LoadObject<UMaterialInterface>(nullptr, *ParentPath);
   if (!ParentMaterial) {
     GAssetHiveImportFailed = true;
     UE_LOG(LogTemp, Error, TEXT("AssetHive: missing Surface parent material: %s"),
-           *UAssetHiveSettings::GetSurfaceParentMaterialPath());
+           *ParentPath);
     return nullptr;
   }
   for (UTexture *Texture : Textures) {
@@ -7876,15 +7917,16 @@ static UMaterialInterface *LoadDecalMaterialParent(
 static UMaterialInstanceConstant *CreateSurfaceMaterialInstance(
     const FString &MaterialFolder, const FString &AssetName, int32 GroupId,
     UTexture *BCRTexture, UTexture *NormalTexture, UTexture *AOTexture,
-    UTexture *MetallicTexture, UTexture *EmissiveTexture, double BaseTiling) {
+    UTexture *MetallicTexture, UTexture *EmissiveTexture, double BaseTiling,
+	const FString& Resolution) {
   UMaterialInterface *ParentMaterial = LoadSurfaceMaterialParent(
-      {BCRTexture, NormalTexture, AOTexture, MetallicTexture, EmissiveTexture});
+      {BCRTexture, NormalTexture, AOTexture, MetallicTexture, EmissiveTexture}, Resolution);
   if (!ParentMaterial) {
     return nullptr;
   }
   const UAssetHiveSettings *Settings = GetDefault<UAssetHiveSettings>();
   const FString MaterialAssetName =
-      UAssetHiveSettings::GetSurfaceMaterialName(AssetName, GroupId);
+      WithSurfaceResolutionSuffix(UAssetHiveSettings::GetSurfaceMaterialName(AssetName, GroupId), Resolution);
   const FString MaterialPackagePath = MaterialFolder / MaterialAssetName;
   UPackage *MaterialPackage = CreatePackage(*MaterialPackagePath);
   UMaterialInstanceConstant *MaterialInstance =
@@ -7899,10 +7941,11 @@ static UMaterialInstanceConstant *CreateSurfaceMaterialInstance(
   }
   MaterialInstance->SetParentEditorOnly(ParentMaterial);
 
-  const FString BCRParameter = Settings->SurfaceBCRParameter.TrimStartAndEnd();
-  const FString NormalParameter = Settings->SurfaceNormalParameter.TrimStartAndEnd();
-  const FString AOParameter = Settings->SurfaceAOParameter.TrimStartAndEnd();
-  const FString MetallicParameter = Settings->SurfaceMetallicParameter.TrimStartAndEnd();
+  const bool bRegular = Resolution == TEXT("1K");
+  const FString BCRParameter = bRegular ? TEXT("BCR") : Settings->SurfaceBCRParameter.TrimStartAndEnd();
+  const FString NormalParameter = bRegular ? TEXT("Normal") : Settings->SurfaceNormalParameter.TrimStartAndEnd();
+  const FString AOParameter = bRegular ? TEXT("AO") : Settings->SurfaceAOParameter.TrimStartAndEnd();
+  const FString MetallicParameter = bRegular ? TEXT("Metallic") : Settings->SurfaceMetallicParameter.TrimStartAndEnd();
   const FString EmissiveParameter = Settings->SurfaceEmissiveParameter.TrimStartAndEnd();
   const FString MetallicSwitch = Settings->SurfaceUseMetallicSwitch.TrimStartAndEnd();
   const FString EmissiveSwitch = Settings->SurfaceUseEmissiveSwitch.TrimStartAndEnd();
@@ -8809,6 +8852,7 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
     }
     const bool bIsAtlas = AssetType == TEXT("atlas");
     const bool bIsSurface = AssetType == TEXT("surface");
+	const FString SurfaceResolution = bIsSurface ? ResolveSurfaceResolution(AssetObject, Root) : FString();
     const bool bIsDecal = AssetType == TEXT("decal");
     const bool bIsHdri = AssetType == TEXT("hdri");
     const bool bIsModelAsset =
@@ -8875,12 +8919,7 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
 			FString TextureGroupMode;
 			AssetObject->TryGetStringField(TEXT("textureGroupMode"), TextureGroupMode);
 			if (AssetType == TEXT("3d") && TextureGroupMode == TEXT("channel")) {
-				// 通道组独立于标准分类，只改变材质流程与对象名前缀。
-				EnvironmentProfile.TypeKey = TEXT("Mask");
-				EnvironmentProfile.TypePrefix = EnvironmentProfile.bTemp ? TEXT("Mask_Temp") : TEXT("Mask");
-				EnvironmentProfile.bBaseFamily = false;
-				EnvironmentProfile.bUseAssetIdOnly = false;
-				EnvironmentProfile.bMask = true;
+				ApplyMaskMaterialMode(EnvironmentProfile);
 			}
       // 导出侧的 categoryFolder 只承载"基础分类目录"。Zion 资产刻意传空串，
       // 由这里按 Asset Tag 推导（ThirdParty/Dressing → Objects、Kits → Kit、
@@ -9130,10 +9169,13 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
     ZionCategoryFolder = ResolveThirdPartyCategoryFolder(
         ZionCategoryFolder, bThirdPartyFolder, bIsZionAsset,
         EnvironmentProfile.bTemp);
-    const FString AssetFolder =
+    FString AssetFolder =
         ZionCategoryFolder.IsEmpty()
             ? AssetDestinationPath / PlantFolderName
             : AssetDestinationPath / ZionCategoryFolder / PlantFolderName;
+	if (bIsSurface) {
+		AssetFolder /= SurfaceResolution;
+	}
     // 产物子目录（2026-10-27 修订）：Surface / Decal 的材质实例与纹理默认都直接放在资产
     // 文件夹下，不再分 MI / Tex 子目录；带 Zion 标签的 Surface / Decal 例外（job 字段
     // materialFolders），仍按 MI / Tex 分目录。植被仍按 MI / Tex / Meshes 分目录，
@@ -9189,7 +9231,7 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
     const bool bNamedZionMaterial = bNamedZion3D || bNamedZionPlant;
     const FString NamedParentType = bNamedZionPlant
         ? TEXT("3dplant|") + PlantProfile.SubtypeFolder + (bUseVT ? TEXT("|vt") : TEXT("|regular"))
-        : EnvironmentProfile.TypeKey;
+        : (EnvironmentProfile.bMask ? TEXT("channel|") : TEXT("texture|")) + EnvironmentProfile.TypeKey;
     const TArray<TSharedPtr<FJsonValue>>* SharedGroups = nullptr;
     if (bNamedZionMaterial && Root->TryGetArrayField(TEXT("namedMaterialGroups"), SharedGroups)) {
       FString Scope;
@@ -9692,8 +9734,7 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
         (Dependencies.bCreateMissing || Dependencies.UpdatesDependencies() || AssetCount > 1);
     TMap<int32, FString> NamedMaterialNames, NamedMaterialSignatures, NamedMaterialCacheKeys;
     const auto NamedOutputStem = [&](int32 Group) {
-      const FString Name = NamedMaterialNames.FindRef(Group);
-      return EnvironmentProfile.bMask ? AssetHiveMaskMaterials::ObjectStem(Name) : Name;
+      return NamedMaterialNames.FindRef(Group);
     };
     TMap<FString, int32> NamedGroupsByName;
     TMap<int32, AssetHiveMaskMaterials::FConfig> MaskConfigs;
@@ -9738,7 +9779,7 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
             break;
           }
           const FString Key = AssetHiveZion3DMaterials::Key(Name);
-					const FString OutputKey = AssetHiveZion3DMaterials::Key(EnvironmentProfile.bMask ? AssetHiveMaskMaterials::ObjectStem(Name) : Name);
+					const FString OutputKey = AssetHiveZion3DMaterials::Key(Name);
 					const FString CacheKey = (AssetDestinationPath / ZionCategoryFolder).ToLower() + TEXT("|") + OutputKey;
           if (NamedGroupsByName.Contains(Key)) {
             GAssetHiveImportFailed = true;
@@ -10144,7 +10185,7 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
         const FString ImportTextureFolder = NamedOwner ? *NamedOwner / TEXT("Tex") : TextureFolder;
         Task->DestinationPath = ImportTextureFolder;
         FString ConfiguredObjectName;
-        if (!EnvironmentProfile.bMask && (bIsSurface || bIsDecal || bNamedZion3D) && SourceTextureObjectNameByPath.Contains(SourceKey)) {
+        if ((bIsSurface || bIsDecal || bNamedZion3D) && SourceTextureObjectNameByPath.Contains(SourceKey)) {
           ConfiguredObjectName = MakeSafeObjectName(SourceTextureObjectNameByPath[SourceKey]);
         }
         FString ImportedTextureName = ConfiguredObjectName;
@@ -10171,6 +10212,9 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
                                       *ToSlotSuffix(SlotName));
           }
         }
+		if (bIsSurface) {
+			ImportedTextureName = WithSurfaceResolutionSuffix(ImportedTextureName, SurfaceResolution);
+		}
         UTexture* ExistingTexture = nullptr;
         if (Dependencies.Reuse(ImportTextureFolder, ImportedTextureName, ExistingTexture)) {
           if (ExistingTexture) TextureBySlotByGroup.FindOrAdd(GroupId).Add(SlotName, ExistingTexture);
@@ -10288,6 +10332,9 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
               // 压缩沿用 ORM 规则（TC_Masks、无 sRGB），已在上面各分支内设置。
               Texture->VirtualTextureStreaming =
                   bUseVT && Texture->MaxTextureSize >= 2048;
+			  if (bIsSurface) {
+				  ApplySurfaceResolution(Texture, SurfaceResolution);
+			  }
               // 视差贴花（POM / Triplanar POM）的 _Dis 固定 1K、明确不参与 VT；
               // 普通贴花不下发 displacement 槽位（导出侧只在视差父材质下导出 _Dis）。
               if (bIsDecal && bDisplacement) {
@@ -10507,7 +10554,7 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
             TextureBySlot.FindRef(TEXT("normal")),
             TextureBySlot.FindRef(TEXT("ao")),
             TextureBySlot.FindRef(TEXT("metalness")),
-            TextureBySlot.FindRef(TEXT("emissive")), SurfaceBaseTiling);
+            TextureBySlot.FindRef(TEXT("emissive")), SurfaceBaseTiling, SurfaceResolution);
       } else if (bUsesObjectMaterial) {
         SetStageProgress(
             static_cast<float>(FMath::Clamp(AssetBaseProgress + 25, 0, 99)),
@@ -11781,6 +11828,130 @@ bool FZionAssetHiveGeneratedTextureSaveTest::RunTest(const FString &Parameters) 
   return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetHiveSurfaceResolutionTest,
+	"AssetHive.Import.SurfaceResolutionBranches",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FAssetHiveSurfaceResolutionTest::RunTest(const FString&) {
+	FAssetHiveMeshStaging Fixture;
+	Fixture.Folder = TEXT("/Game/__AssetHiveSurface_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	const FString Source = FPaths::CreateTempFilename(*FPaths::ProjectSavedDir(), TEXT("Surface"), TEXT(".png"));
+	ON_SCOPE_EXIT { IFileManager::Get().Delete(*Source); };
+	TArray<FColor> Pixels;
+	Pixels.Init(FColor(128, 128, 255, 128), 64);
+	TArray64<uint8> Png;
+	FImageUtils::PNGCompressImageArray(8, 8, Pixels, Png);
+	if (!TestTrue(TEXT("写入测试纹理"), FFileHelper::SaveArrayToFile(Png, *Source))) return false;
+
+	auto Asset = MakeShared<FJsonObject>();
+	Asset->SetStringField(TEXT("name"), TEXT("Stone"));
+	Asset->SetStringField(TEXT("id"), TEXT("test"));
+	Asset->SetStringField(TEXT("assetType"), TEXT("surface"));
+	Asset->SetStringField(TEXT("categoryFolder"), TEXT(""));
+	Asset->SetStringField(TEXT("assetFolderName"), TEXT("Stone"));
+	Asset->SetBoolField(TEXT("materialFolders"), true);
+	auto Params = MakeShared<FJsonObject>();
+	Params->SetNumberField(TEXT("baseTiling"), 2.5);
+	Asset->SetObjectField(TEXT("materialParams"), Params);
+	auto Slot = MakeShared<FJsonObject>();
+	Slot->SetStringField(TEXT("file"), Source);
+	Slot->SetStringField(TEXT("slot"), TEXT("BCR"));
+	Asset->SetArrayField(TEXT("textureFiles"), {MakeShared<FJsonValueString>(Source)});
+	Asset->SetArrayField(TEXT("textureSlots"), {MakeShared<FJsonValueObject>(Slot)});
+	auto Job = MakeShared<FJsonObject>();
+	Job->SetStringField(TEXT("resolution"), TEXT("4k"));
+	Job->SetArrayField(TEXT("assets"), {MakeShared<FJsonValueObject>(Asset)});
+	TestEqual(TEXT("旧 4K 档位收敛为 2K"), ResolveSurfaceResolution(Asset, Job), FString(TEXT("2K")));
+	auto* Importer = NewObject<UAssetHiveImportCommandlet>();
+	FGCObjectScopeGuard Guard(Importer);
+	UMaterialInstanceConstant* PreviousMI = nullptr;
+	UTexture* PreviousTexture = nullptr;
+	for (const FString Resolution : {FString(TEXT("2K")), FString(TEXT("1K")), FString(TEXT("2K"))}) {
+		Asset->SetStringField(TEXT("surfaceResolution"), Resolution);
+		const FString TextureName = TEXT("T_Env_Tile_Stone_test_BCR_") + Resolution;
+		Slot->SetStringField(TEXT("objectName"), TextureName);
+		Slot->SetStringField(TEXT("resolution"), Resolution);
+		TArray<FString> Folders;
+		if (!TestEqual(TEXT("导入分辨率分支"), Importer->ImportJob(Job, Fixture.Folder, {}, &Folders), 0)
+			|| !TestEqual(TEXT("单个输出分支"), Folders.Num(), 1)) return false;
+		TestTrue(TEXT("分辨率位于资产文件夹下"), Folders[0].EndsWith(TEXT("/") + Resolution));
+		const FString MIName = TEXT("MI_Env_Tile_Stone_test_") + Resolution;
+		auto* MI = LoadObject<UMaterialInstanceConstant>(nullptr, *(Folders[0] / TEXT("MI") / MIName + TEXT(".") + MIName));
+		auto* Texture = LoadObject<UTexture2D>(nullptr, *(Folders[0] / TEXT("Tex") / TextureName + TEXT(".") + TextureName));
+		if (!TestNotNull(TEXT("分支材质存在"), MI) || !TestNotNull(TEXT("分支纹理存在"), Texture)) return false;
+		TestEqual(TEXT("父材质按分辨率选择"), MI->Parent->GetPathName(), GetSurfaceParentPath(Resolution));
+		TestEqual(TEXT("1K 全部非 VT，2K 开启 VT"), bool(Texture->VirtualTextureStreaming), Resolution == TEXT("2K"));
+		TestEqual(TEXT("纹理最大尺寸按分支设置"), Texture->MaxTextureSize, Resolution == TEXT("1K") ? 1024 : 2048);
+		UTexture* Bound = nullptr;
+		MI->GetTextureParameterValue(FMaterialParameterInfo(Resolution == TEXT("1K") ? TEXT("BCR") : TEXT("BCR_VT")), Bound);
+		TestEqual(TEXT("纹理绑定到实际父材质参数"), Bound, static_cast<UTexture*>(Texture));
+		FLinearColor Tiling;
+		MI->GetVectorParameterValue(FMaterialParameterInfo(TEXT("Tiling_Offset")), Tiling);
+		TestEqual(TEXT("Base Tiling 保留"), Tiling, FLinearColor(2.5f, 2.5f, 0.f, 0.f));
+		if (PreviousMI) {
+			TestTrue(TEXT("相邻分支实例独立"), MI != PreviousMI);
+			TestTrue(TEXT("相邻分支纹理独立"), Texture != PreviousTexture);
+			TestEqual(TEXT("重导不改变另一分支 VT"), bool(PreviousTexture->VirtualTextureStreaming), Resolution == TEXT("1K"));
+		}
+		PreviousMI = MI;
+		PreviousTexture = Texture;
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetHiveMaskMip0DensityTest,
+    "AssetHive.Import.MaskMip0Density",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FAssetHiveMaskMip0DensityTest::RunTest(const FString& Parameters) {
+  auto* Texture = NewObject<UTexture2D>(GetTransientPackage(), NAME_None, RF_Transient);
+  Texture->Source.Init(2048, 1024, 1, 1, TSF_BGRA8);
+  Texture->MaxTextureSize = 1024;
+  Texture->VirtualTextureStreaming = false;
+  Texture->PostEditChange();
+  const FIntPoint Mip0 = AssetHiveMaskMaterials::GetMip0Size(Texture);
+  TestEqual(TEXT("Density uses the built Mip0, not the larger source image"), Mip0, FIntPoint(1024, 512));
+
+  auto* Mesh = NewObject<UStaticMesh>();
+  Mesh->AddSourceModel();
+  Mesh->GetStaticMaterials().Add(FStaticMaterial(nullptr, TEXT("Wall"), TEXT("Wall")));
+  FMeshDescription Description;
+  FStaticMeshAttributes Attributes(Description);
+  Attributes.Register();
+  auto UVs = Attributes.GetVertexInstanceUVs();
+  UVs.SetNumChannels(1);
+  const auto Group = Description.CreatePolygonGroup();
+  Attributes.GetPolygonGroupMaterialSlotNames()[Group] = TEXT("Wall");
+  TArray<FVertexInstanceID> Corners;
+  for (int32 K = 0; K < 3; ++K) {
+    const auto Vertex = Description.CreateVertex();
+    Attributes.GetVertexPositions()[Vertex] = FVector3f(K == 1 ? 100 : 0, K == 2 ? 100 : 0, 0);
+    const auto Corner = Description.CreateVertexInstance(Vertex);
+    UVs.Set(Corner, 0, FVector2f(K == 1 ? 1 : 0, K == 2 ? 1 : 0));
+    Corners.Add(Corner);
+  }
+  Description.CreateTriangle(Group, Corners);
+  Mesh->CreateMeshDescription(0, MoveTemp(Description));
+  Mesh->CommitMeshDescription(0);
+  AssetHiveMaskMaterials::FConfig Config;
+  Config.MaskUV = 0;
+  AssetHiveMaskMaterials::FLayer Layer;
+  Layer.UVSet = 0;
+  Layer.BCR = Texture;
+  Config.Layers.Add(TEXT("R"), Layer);
+  FString Error;
+  if (!TestTrue(TEXT("Measure a one-meter UV span"), AssetHiveMaskMaterials::MeasureTiling(Config, {Mesh}, {}, 1, 1, Error))) {
+    AddError(Error);
+    return false;
+  }
+  TestTrue(TEXT("1024px Mip0 X yields 768 px/m"), FMath::IsNearlyEqual(Config.Layers[TEXT("R")].Tiling.R, 0.75f));
+  TestTrue(TEXT("512px Mip0 Y yields 768 px/m"), FMath::IsNearlyEqual(Config.Layers[TEXT("R")].Tiling.G, 1.5f));
+  Texture->MaxTextureSize = 512;
+  Texture->PostEditChange();
+  if (!TestTrue(TEXT("Rebuild and measure again"), AssetHiveMaskMaterials::MeasureTiling(Config, {Mesh}, {}, 1, 1, Error))) return false;
+  TestTrue(TEXT("Rebuilt 512px Mip0 X preserves 768 px/m"), FMath::IsNearlyEqual(Config.Layers[TEXT("R")].Tiling.R, 1.5f));
+  TestTrue(TEXT("Rebuilt 256px Mip0 Y preserves 768 px/m"), FMath::IsNearlyEqual(Config.Layers[TEXT("R")].Tiling.G, 3.0f));
+  return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetHiveAssetIdNamingTest,
     "AssetHive.Import.AssetIdNaming",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -11807,6 +11978,18 @@ bool FAssetHiveAssetIdNamingTest::RunTest(const FString &Parameters) {
   TestEqual(TEXT("Kits keeps legacy naming"),
             BuildStemForTag(TEXT("Kits")),
             FString(TEXT("Env_Kit_WoodenBox_abc123")));
+  for (const TCHAR* Tag : {TEXT("Kits"), TEXT("Destructible"), TEXT("Props"), TEXT("Dressing"), TEXT("Megascans")}) {
+    auto Profile = ApplyThirdPartyLegacyNaming(ResolveEnvironmentAssetProfile({Tag}), {Tag});
+    const FString Before = BuildEnvironmentObjectStem(Profile, TEXT("Wall"), TEXT("id123"));
+    const FString Folder = Profile.FolderName;
+    const FString Type = Profile.TypeKey;
+    ApplyMaskMaterialMode(Profile);
+    TestEqual(TEXT("Channel mode preserves classification naming"), BuildEnvironmentObjectStem(Profile, TEXT("Wall"), TEXT("id123")), Before);
+    TestEqual(TEXT("Channel mode preserves classification folder"), Profile.FolderName, Folder);
+    TestEqual(TEXT("Channel mode preserves material classification"), Profile.TypeKey, Type);
+    TestTrue(TEXT("Channel mode still uses Mask material processing"), Profile.bMask);
+    TestFalse(TEXT("Channel mode does not use the opacity base family"), Profile.bBaseFamily);
+  }
   TestEqual(TEXT("旧 MEGA 不再决定分类命名"),
             BuildStemForTag(TEXT("MEGA")),
             FString(TEXT("Env_WoodenBox_abc123")));

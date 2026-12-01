@@ -6,14 +6,17 @@
 #include "Engine/Texture2D.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "StaticMeshAttributes.h"
+#include "TextureCompiler.h"
 
 namespace AssetHiveMaskMaterials {
 
-inline FString ObjectStem(FString Name) {
-	Name.RemoveFromStart(TEXT("Env_"), ESearchCase::IgnoreCase);
-	if (!Name.RemoveFromStart(TEXT("Mask_"), ESearchCase::IgnoreCase))
-		Name.RemoveFromStart(TEXT("MEGA_"), ESearchCase::IgnoreCase);
-	return TEXT("Env_Mask_") + Name;
+inline FIntPoint GetMip0Size(UTexture* Texture) {
+	UTexture2D* Texture2D = Cast<UTexture2D>(Texture);
+	if (!Texture2D) return FIntPoint::ZeroValue;
+	// 引用纹理刚加载时尺寸查询会返回占位图；只在显式导入时等待此纹理编译完成。
+	FTextureCompilingManager::Get().FinishCompilation({Texture2D});
+	const FTexturePlatformData* Data = Texture2D->GetPlatformData();
+	return Data && !Data->Mips.IsEmpty() ? FIntPoint(Data->Mips[0].SizeX, Data->Mips[0].SizeY) : FIntPoint::ZeroValue;
 }
 
 struct FLayer {
@@ -167,12 +170,15 @@ inline bool MeasureTiling(FConfig& Config, const TArray<UStaticMesh*>& Meshes,
 			UTexture* DensityTexture = Layer.BCR ? Layer.BCR : Layer.Normal;
 			if (!DensityTexture) Config.Parent->GetTextureParameterValue(
 					FMaterialParameterInfo(FName(*(TEXT("Tiling ") + Pair.Key + TEXT("_BCR")))), DensityTexture);
-			if (!DensityTexture || DensityTexture->GetSurfaceWidth() <= 0 || DensityTexture->GetSurfaceHeight() <= 0) {
+			const FIntPoint TextureSize = GetMip0Size(DensityTexture);
+			if (TextureSize.X <= 0 || TextureSize.Y <= 0) {
 				Error = TEXT("Mask 通道纹理尺寸无效：") + Pair.Key;
 				return false;
 			}
 			const double TexelsPerUV = 7.68 * FMath::Sqrt(WorldArea / UVArea); // UE 长度单位为厘米。
-			const FLinearColor Tiling(TexelsPerUV / DensityTexture->GetSurfaceWidth(), TexelsPerUV / DensityTexture->GetSurfaceHeight(), 0, 0);
+			const FLinearColor Tiling(TexelsPerUV / TextureSize.X, TexelsPerUV / TextureSize.Y, 0, 0);
+			UE_LOG(LogTemp, Log, TEXT("AssetHive Mask %s %s: Mip0=%dx%d, AreaCm2=%.6f, UVArea=%.6f, Tiling=%.6f,%.6f (768 px/m)"),
+				*Mesh->GetName(), *Pair.Key, TextureSize.X, TextureSize.Y, WorldArea, UVArea, Tiling.R, Tiling.G);
 			if (bMeasured && (!FMath::IsNearlyEqual(Layer.Tiling.R, Tiling.R, FMath::Max(0.0001f, Tiling.R * 0.001f)) ||
 					!FMath::IsNearlyEqual(Layer.Tiling.G, Tiling.G, FMath::Max(0.0001f, Tiling.G * 0.001f)))) {
 				Error = TEXT("同名 Mask 材质的网格 UV 密度不同，无法用同一 Tiling 达到 768 px/m：") + Mesh->GetName();

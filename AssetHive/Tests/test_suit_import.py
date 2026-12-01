@@ -486,13 +486,16 @@ class SuitImportTests(unittest.TestCase):
             {'key': 'owner:staticMesh:head', 'path': foreign.path},
             {'key': 'owner:skeletalMesh:head', 'path': '/Game/Deleted/SK_Head'},
             {'key': 'other:material:head', 'path': owned.path}]}]}
-        with patch.object(module, 'read_registry', return_value={}), patch.object(module, 'load', side_effect=objects.get), patch.object(module, 'owned_objects', return_value={}):
+        library = types.SimpleNamespace(query_character_status_assets=lambda keys, paths: __import__('json').dumps(
+            {'assets': [{'key': obj.tags[module.KEY], 'path': obj.path} for obj in objects.values()]}))
+        with patch.object(module, 'read_registry', return_value={}), patch.object(module.unreal, 'AssetHiveModelCatalogLibrary', library, create=True):
             rows = {row['key']: row for row in module.suit_status(job)['entries']}
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(rows), 4)
         self.assertTrue(rows['owner:material:head']['present'])
         self.assertFalse(rows['owner:material:head']['associationPending'])
         self.assertTrue(rows['owner:staticMesh:head']['associationPending'])
         self.assertFalse(rows['owner:skeletalMesh:head']['present'])
+        self.assertTrue(rows['other:material:head']['associationPending'])
         self.assertEqual(foreign.tags[module.KEY], 'other:staticMesh:head')
 
     def test_item_destination_accepts_current_character_root_and_rejects_old_root(self):
@@ -760,7 +763,9 @@ class SuitImportTests(unittest.TestCase):
     def test_status_observes_delete_and_restore_without_import_or_save(self):
         original = Asset(self.entry['key'], self.entry['targetPath'], self.entry)
         for exists in (True, False, True):
-            with patch.object(module, 'read_registry', return_value=self.records), patch.object(module, 'load', return_value=original if exists else None), patch.object(module, 'owned_objects', return_value={}), patch.object(module, 'import_file') as importer, patch.object(module, 'write_registry') as writer:
+            library = types.SimpleNamespace(query_character_status_assets=lambda keys, paths: __import__('json').dumps(
+                {'assets': [{'key': original.tags[module.KEY], 'path': original.path}] if exists else []}))
+            with patch.object(module, 'read_registry', return_value=self.records), patch.object(module.unreal, 'AssetHiveModelCatalogLibrary', library, create=True), patch.object(module, 'import_file') as importer, patch.object(module, 'write_registry') as writer:
                 row = module.suit_status(self.job)['entries'][0]
                 self.assertEqual(row['present'], exists)
                 self.assertEqual(bool(row['path']), exists)
