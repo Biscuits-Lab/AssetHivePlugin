@@ -99,6 +99,7 @@ def same_entry_content(saved, entry):
         return result
     return (bool(saved.get('sourceHash') or saved.get('fingerprint'))
             and config(saved.get('config')) == config(entry.get('config'))
+            and set(saved.get('publicMaterialExclusions', [])) == set(entry.get('publicMaterialExclusions', []))
             and all(saved.get(field) == entry.get(field) for field in
                     ('sourceHash', 'skeletonPath', 'materials', 'externalMaterials', 'textures', 'heroSharedRoles')))
 
@@ -730,6 +731,10 @@ def validate_entry(entry, deleted_owners=()):
             if config['lodPolicy'] == 'lod1-reduction-v2' and (not hasattr(library, 'get_character_lod_quality_version') or library.get_character_lod_quality_version() != 1):
                 raise RuntimeError('请更新并重启 UE 插件，以启用 LOD 结构保护；尚未导入任何资源')
     resolve_hero_shared_materials(entry)
+    if entry.get('publicMaterialRules'):
+        import assethive_public_materials
+        from types import SimpleNamespace
+        assethive_public_materials.remap_entry(entry, entry['publicMaterialRules'], SimpleNamespace(**globals()))
     if entry.get('validationError'):
         raise RuntimeError(entry['validationError'])
     path = entry.get('targetPath', '')
@@ -1252,6 +1257,9 @@ def inspect(job):
                       if not slot.material_interface and
                       (entry.get('materials', {}).get(mapped_slot_name(slot_name(slot), entry))
                        or entry.get('externalMaterials', {}).get(mapped_slot_name(slot_name(slot), entry)))]
+            repair += [slot_name(slot) for slot in slots
+                       if slot_name(slot) in entry.get('publicMaterialChangedSlots', [])
+                       and object_path(slot.material_interface) != object_path(load(entry.get('externalMaterials', {}).get(slot_name(slot))))]
         if weapon_physics_enabled(entry) and not obj.get_editor_property('physics_asset'):
             row.update(action='updated', message='补充武器物理资产')
         elif repair:
@@ -1915,7 +1923,7 @@ def apply_job(job):
                         slots = obj.get_editor_property(prop)
                         for index, slot in enumerate(slots):
                             name = mapped_slot_name(slot_name(slot), entry)
-                            if str(slot.material_slot_name) in old_materials and name not in entry.get('auxiliarySlots', []) and name not in row.get('repair', []) and not adopt_item_materials and not entry.get('adoptStaticMaterials') and decision != 'applyMapping' and entry.get('config', {}).get('materialMode') != 'blockout' and (old_config or {}).get('materialMode') != 'blockout':
+                            if str(slot.material_slot_name) in old_materials and name not in entry.get('auxiliarySlots', []) and name not in row.get('repair', []) and name not in entry.get('publicMaterialChangedSlots', []) and not adopt_item_materials and not entry.get('adoptStaticMaterials') and decision != 'applyMapping' and entry.get('config', {}).get('materialMode') != 'blockout' and (old_config or {}).get('materialMode') != 'blockout':
                                 slot.material_interface = old_materials[str(slot.material_slot_name)]
                             elif name in entry['materials']:
                                 slot.material_interface = resolved[entry['materials'][name]]
@@ -2019,7 +2027,7 @@ def apply_job(job):
 
 def suit_status(job):
     if job.get('capabilityProbe'):
-        capabilities = ['characterStatusV2', 'characterLinkOnlyV1', 'characterLodResetV2', 'characterBlockoutV1', 'characterBlockoutInstancesV2', 'characterShadingMaskV1', 'characterMaterialHandoffV1', 'characterMaterialHandoffV2', 'characterAssociationSyncV1', 'characterPathAssociationV1', 'characterSharedReferencesV1']
+        capabilities = ['characterPublicMaterialsV1', 'characterStatusV2', 'characterLinkOnlyV1', 'characterLodResetV2', 'characterBlockoutV1', 'characterBlockoutInstancesV2', 'characterShadingMaskV1', 'characterMaterialHandoffV1', 'characterMaterialHandoffV2', 'characterAssociationSyncV1', 'characterPathAssociationV1', 'characterSharedReferencesV1']
         library = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
         if library and hasattr(library, 'query_character_status_assets'):
             capabilities.append('characterStatusV3')
@@ -2075,6 +2083,10 @@ def run_job_file(input_path, output_path):
         elif job.get('phase') in ('linkInspect', 'linkNormalize', 'linkApply'):
             import runpy
             result = runpy.run_path(os.path.join(os.path.dirname(__file__), 'assethive_link_only.py'))['run'](job)
+        elif job.get('phase') == 'publicMaterials':
+            from types import SimpleNamespace
+            import assethive_public_materials
+            result = assethive_public_materials.run(job, SimpleNamespace(**globals()))
         elif job.get('phase') == 'status':
             result = suit_status(job)
         elif job.get('phase') == 'inspect':
