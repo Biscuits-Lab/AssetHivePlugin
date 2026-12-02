@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+from copy import deepcopy
 
 PARENTS = {
     "grass": "/Game/MaterialLibrary/Environment/MI_Foliage/MI_Env_NaniteFoliage_Grass_vt",
@@ -23,6 +24,30 @@ def safe_name(value):
     return value
 
 
+def plant_identifier(asset):
+    explicit = asset.get("plantObjectIdentifier")
+    if explicit:
+        return safe_name(explicit)
+    tags = {str(t).strip().casefold() for key in ("standardAssetTags", "tags") for t in asset.get(key, [])}
+    third_party = bool(tags & {"thirdparty", "megascans", "pbrmax"}) or str(asset.get("source", "")).casefold() in {"megascans", "pbrmax"}
+    if third_party and not asset.get("zionTags") and "temp" not in tags:
+        if not asset.get("id"):
+            raise ValueError("第三方 Nanite Foliage 缺少库 ID")
+        return safe_name(asset["id"])
+    return safe_name(asset["name"])
+
+
+def apply_naming(asset):
+    asset = deepcopy(asset)
+    identifier = plant_identifier(asset)
+    for variant in asset["naniteFoliage"]["variants"]:
+        key = str(variant.get("variantKey") or (re.search(r"(\d+)$", variant["name"]) or ["", "01"])[1])
+        if key.isdigit():
+            key = f"{int(key):02d}"
+        variant["objectStem"] = f"{identifier}_{safe_name(key)}"
+    return asset
+
+
 def overwrite_targets(policy):
     if isinstance(policy, list):
         if any(x not in {"mesh", "material", "texture"} for x in policy):
@@ -32,12 +57,12 @@ def overwrite_targets(policy):
 
 
 def variant_paths(folder, variant):
-    base = "Env_Foliage_" + safe_name(variant["name"])
+    base = "Env_Foliage_" + safe_name(variant.get("objectStem") or variant["name"])
     mesh_folder = f"{folder}/{safe_name(variant['name'])}/SKM"
     return base, mesh_folder, f"{mesh_folder}/SK_{base}"
 
 
-def resource_layout(asset, folder):
+def resource_layout(asset, folder, legacy=False):
     """以实际使用变体决定共享层级；同一纹理跨材质组使用时也只导入一次。"""
     manifest = asset["naniteFoliage"]
     owners = {g["key"]: set() for g in manifest["groups"]}
@@ -48,11 +73,15 @@ def resource_layout(asset, folder):
         for material in variant["materials"]:
             owners[material["key"]].add(safe_name(variant["name"]))
     output, textures, file_hashes = {}, {}, {}
+    identifier = safe_name(asset["name"]) if legacy else plant_identifier(asset)
+    stems = {v["name"]: v["name"] if legacy else v.get("objectStem") or v["name"] for v in manifest["variants"]}
     for group in sorted(manifest["groups"], key=lambda g: (g["ownerVariant"], g["name"], g["key"])):
         key = group["key"]
         if not owners[key]:
             raise ValueError(f"材质组没有使用变体：{key}")
-        stem = safe_name(asset["name"]) if len(manifest["groups"]) == 1 else safe_name(group["ownerVariant"]) + "_" + safe_name(group["name"])
+        stem = identifier if len(manifest["groups"]) == 1 else safe_name(stems[group["ownerVariant"]]) + "_" + safe_name(group["name"])
+        if not legacy:
+            stem += "_NF"
         destination = folder if len(owners[key]) > 1 else folder + "/" + next(iter(owners[key]))
         output[key] = {"material": f"{destination}/MI/MI_Env_Foliage_{stem}", "textures": {}}
         for slot, file in group["textures"].items():
@@ -72,6 +101,49 @@ def resource_layout(asset, folder):
     return output
 
 
+def migrate_legacy_names(asset, folder):
+    """仅改名已有分支对象，保持材质覆写与网格引用；两套对象并存时停止。"""
+    import unreal
+    old_layout, new_layout = resource_layout(asset, folder, True), resource_layout(asset, folder)
+    targets = overwrite_targets(asset.get("meshOverwritePolicy", "all"))
+    paths = {}
+    for key, old in old_layout.items():
+        if "material" in targets:
+            paths[old["material"]] = new_layout[key]["material"]
+        if "texture" in targets:
+            for slot, source in old["textures"].items():
+                paths[source] = new_layout[key]["textures"][slot]
+    for variant in asset["naniteFoliage"]["variants"]:
+        if "mesh" not in targets:
+            continue
+        old = {k: v for k, v in variant.items() if k != "objectStem"}
+        old_base, _, old_mesh = variant_paths(folder, old)
+        new_base, _, new_mesh = variant_paths(folder, variant)
+        paths[old_mesh] = new_mesh
+        variant_folder = f"{folder}/{safe_name(variant['name'])}"
+        paths[f"{variant_folder}/PhyAssets/PHYS_{old_base}"] = f"{variant_folder}/PhyAssets/PHYS_{new_base}"
+        if old_base != new_base:
+            for source in unreal.EditorAssetLibrary.list_assets(variant_folder, recursive=True):
+                source = source.split(".", 1)[0]
+                directory, name = source.rsplit("/", 1)
+                if old_base in name and ("/Assembly" in directory or "/PhyAssets" in directory):
+                    paths[source] = directory + "/" + name.replace(old_base, new_base, 1)
+    plans = []
+    for source, target in paths.items():
+        if source == target or not unreal.EditorAssetLibrary.does_asset_exist(source):
+            continue
+        obj = unreal.load_asset(source)
+        # A redirector from a previous migration is not another asset to rename.
+        if not obj or obj.get_path_name().split(".", 1)[0] != source:
+            continue
+        if unreal.EditorAssetLibrary.does_asset_exist(target):
+            raise RuntimeError(f"旧命名与新命名资产同时存在，请先确认：{source} -> {target}")
+        plans.append((obj, target))
+    for obj in publish_assets(plans):
+        save_asset(obj)
+    return [target for _, target in plans]
+
+
 def geometry_path(folder, variant, obj):
     import unreal
     base, _, _ = variant_paths(folder, variant)
@@ -85,7 +157,13 @@ def geometry_path(folder, variant, obj):
         category = "Assembly"
     else:
         raise RuntimeError(f"USDA 生成了未支持的资产类型：{obj.get_path_name()} ({obj.get_class().get_name()})")
-    return f"{folder}/{safe_name(variant['name'])}/{category}/{obj.get_name()}"
+    name = obj.get_name()
+    if category == "Assembly" and (base not in name or not re.search(r"(?:^|_)Part_", name, re.IGNORECASE)):
+        prefix = "SK" if isinstance(obj, unreal.SkeletalMesh) else "SM"
+        part = re.search(r"(?:^|_)Part_(.+)$", name, re.IGNORECASE)
+        suffix = part[1] if part else re.sub(r"^(?:SK|SM)_", "", name)
+        name = f"{prefix}_{base}_Part_{suffix}"
+    return f"{folder}/{safe_name(variant['name'])}/{category}/{name}"
 
 
 def publish_assets(plans):
@@ -113,8 +191,55 @@ def publish_assets(plans):
     return [obj for obj, _ in plans]
 
 
+def primary_import_mesh(objects, variant):
+    import unreal
+    expected = "SK_" + variant_paths("", variant)[0]
+    meshes = [obj for obj in objects if isinstance(obj, unreal.SkeletalMesh)]
+    exact = [obj for obj in meshes if obj.get_name() == expected]
+    if len(exact) == 1:
+        return exact[0]
+    # USD 将末尾 _10 等数字当作自动名称编号移除；用实际 Assembly 识别主网格。
+    candidates = [obj for obj in meshes if unreal.ZionAssetHiveFoliageLibrary.is_assembly(obj)] if variant.get("assembly") else meshes
+    if len(candidates) != 1:
+        raise RuntimeError(f"USDA 无法唯一识别主骨骼网格：{expected}（{len(candidates)} 个候选）")
+    return candidates[0]
+
+
 def publish_geometry(objects, folder, variant):
-    return publish_assets([(obj, geometry_path(folder, variant, obj)) for obj in objects])
+    import unreal
+    part_names = {}
+    base, _, primary_path = variant_paths(folder, variant)
+    primary = primary_import_mesh(objects, variant)
+    primary_physics = primary.get_editor_property("physics_asset")
+    if variant.get("assembly"):
+        data = primary.get_editor_property("nanite_settings").get_editor_property("nanite_assembly_data")
+        available = {obj.get_path_name(): obj for obj in objects}
+        for index, part in enumerate(data.get_editor_property("parts")):
+            source = part.get_editor_property("mesh_object_path").export_text()
+            if source not in available:
+                raise RuntimeError(f"Assembly 部件不在本次导入资产中：{source}")
+            obj = available[source]
+            prefix = "SK" if isinstance(obj, unreal.SkeletalMesh) else "SM"
+            part_names.setdefault(source, f"{prefix}_{base}_Part_{index + 1:03d}")
+    plans, base_index = [], 0
+    for obj in objects:
+        if obj == primary:
+            target = primary_path
+        elif obj == primary_physics:
+            target = f"{folder}/{safe_name(variant['name'])}/PhyAssets/PHYS_{base}"
+        else:
+            target = geometry_path(folder, variant, obj)
+        if variant.get("assembly") and isinstance(obj, (unreal.SkeletalMesh, unreal.StaticMesh)) and target != primary_path:
+            name = part_names.get(obj.get_path_name())
+            if not name:
+                base_index += 1
+                prefix = "SK" if isinstance(obj, unreal.SkeletalMesh) else "SM"
+                name = f"{prefix}_{base}_Part_Base_{base_index:03d}"
+            target = f"{folder}/{safe_name(variant['name'])}/Assembly/{name}"
+        plans.append((obj, target))
+    # 先替换旧主装配；否则逐个替换其部件时，每次都会重新构建整株 Nanite。
+    plans.sort(key=lambda plan: plan[0] != primary)
+    return publish_assets(plans)
 
 
 def rebuild_physics_asset(mesh, objects, folder, variant):
@@ -261,7 +386,7 @@ def prepare_stage(variant, material_paths, destination):
     layer = source.Flatten()
     stage = Usd.Stage.Open(layer)
     original_root = stage.GetDefaultPrim()
-    base = "Env_Foliage_" + safe_name(variant["name"])
+    base = "Env_Foliage_" + safe_name(variant.get("objectStem") or variant["name"])
     # NamespaceEditor 同步更新 Skeleton / material / prototype 关系。
     editor = Usd.NamespaceEditor(stage)
     old_root = original_root.GetPath()
@@ -343,8 +468,7 @@ def import_variant(variant, folder, material_paths, derived_dir, preserve_materi
     task.save = False
     unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
     objects = list(task.get_objects())
-    if not any(isinstance(obj, unreal.SkeletalMesh) and obj.get_name() == "SK_" + base for obj in objects):
-        raise RuntimeError(f"USDA 导入未生成预期的骨骼网格：SK_{base}")
+    primary_import_mesh(objects, variant)
     for obj in objects:
         if not obj.get_path_name().startswith(staging + "/"):
             raise RuntimeError(f"USDA 返回了暂存目录以外的资产：{obj.get_path_name()}")
@@ -373,19 +497,20 @@ def run_job(job):
         raise RuntimeError("请编译并加载包含 Nanite Foliage 的 AssetHive 插件")
     if not hasattr(unreal, "UsdStageAssetImportFactory"):
         raise RuntimeError("请启用 USD Importer 插件并重启编辑器")
-    asset, folder = job["asset"], job["folder"].rstrip("/")
+    asset, folder = apply_naming(job["asset"]), job["folder"].rstrip("/")
     if not folder.startswith("/Game/") or ".." in folder.split("/"):
         raise ValueError("无效目标路径")
     manifest = asset["naniteFoliage"]
     if manifest.get("version") != 1 or not manifest.get("variants") or not manifest.get("groups"):
         raise ValueError("Nanite Foliage 清单无效")
     targets = overwrite_targets(asset.get("meshOverwritePolicy", "all"))
-    missing = [v for v in manifest["variants"] if not unreal.EditorAssetLibrary.does_asset_exist(variant_paths(folder, v)[2])]
-    force_groups = {m["key"] for v in missing for m in v["materials"]}
     for v in manifest["variants"]:
         for file in (v["file"], v["windFile"]):
             if not Path(file).is_file():
                 raise ValueError(f"源文件不存在：{file}")
+    migrate_legacy_names(asset, folder)
+    missing = [v for v in manifest["variants"] if not unreal.EditorAssetLibrary.does_asset_exist(variant_paths(folder, v)[2])]
+    force_groups = {m["key"] for v in missing for m in v["materials"]}
     materials, updated_materials = prepare_materials(asset, folder, force_groups)
     derived_dir = Path(unreal.Paths.project_saved_dir()) / "AssetHive" / "NaniteFoliage" / hashlib.sha256(folder.encode()).hexdigest()[:16]
     imported = []

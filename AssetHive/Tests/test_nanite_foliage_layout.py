@@ -12,6 +12,90 @@ spec.loader.exec_module(module)
 
 
 class NaniteFoliageLayoutTests(unittest.TestCase):
+    def test_publish_uses_assembly_part_indices_instead_of_usd_generated_names(self):
+        class Mesh:
+            def __init__(self,name):self.name=name
+            def get_name(self):return self.name
+            def get_path_name(self):return '/Game/Test/_Import/'+self.name+'.'+self.name
+            def get_editor_property(self,key):return None if key == 'physics_asset' else SimpleNamespace(get_editor_property=lambda _:SimpleNamespace(get_editor_property=lambda _:parts))
+        main=Mesh('SK_Env_Foliage_id_01')
+        meshes=[Mesh('SK_generated_Part'),Mesh('SK_generated_Part_0')]
+        parts=[SimpleNamespace(get_editor_property=lambda _,m=m:SimpleNamespace(export_text=m.get_path_name)) for m in meshes]
+        api=SimpleNamespace(SkeletalMesh=Mesh,StaticMesh=type('Static',(),{}),PhysicsAsset=type('Physics',(),{}),Skeleton=type('Skeleton',(),{}))
+        with patch.dict('sys.modules',{'unreal':api}),patch.object(module,'publish_assets') as publish:
+            module.publish_geometry([main]+meshes,'/Game/Test',{'name':'Tree_01','objectStem':'id_01','assembly':True})
+        paths=[p for _,p in publish.call_args.args[0]]
+        self.assertEqual(paths,['/Game/Test/Tree_01/SKM/SK_Env_Foliage_id_01','/Game/Test/Tree_01/Assembly/SK_Env_Foliage_id_01_Part_001','/Game/Test/Tree_01/Assembly/SK_Env_Foliage_id_01_Part_002'])
+
+    def test_numeric_variant_suffix_uses_actual_assembly_and_normalizes_main_physics(self):
+        class Physics:
+            def get_name(self):return 'PHYS_Env_Foliage_id'
+            def get_path_name(self):return '/Game/Test/_Import/' + self.get_name()
+        physics = Physics()
+        class Mesh:
+            def __init__(self, name):self.name = name
+            def get_name(self):return self.name
+            def get_path_name(self):return '/Game/Test/_Import/' + self.name
+            def get_editor_property(self, key):
+                if key == 'physics_asset':return physics
+                return SimpleNamespace(get_editor_property=lambda _:SimpleNamespace(get_editor_property=lambda _:[]))
+        main, part = Mesh('SK_Env_Foliage_id'), Mesh('SK_Env_Foliage_id_0')
+        api = SimpleNamespace(SkeletalMesh=Mesh, StaticMesh=type('Static',(),{}), PhysicsAsset=Physics, Skeleton=type('Skeleton',(),{}),
+            ZionAssetHiveFoliageLibrary=SimpleNamespace(is_assembly=lambda mesh:mesh == main))
+        variant = {'name':'Tree_10','objectStem':'id_10','assembly':True}
+        with patch.dict('sys.modules', {'unreal':api}), patch.object(module,'publish_assets') as publish:
+            module.publish_geometry([part, physics, main], '/Game/Test', variant)
+            self.assertEqual(publish.call_args.args[0][0], (main, '/Game/Test/Tree_10/SKM/SK_Env_Foliage_id_10'))
+            self.assertIn((main, '/Game/Test/Tree_10/SKM/SK_Env_Foliage_id_10'), publish.call_args.args[0])
+            self.assertIn((physics, '/Game/Test/Tree_10/PhyAssets/PHYS_Env_Foliage_id_10'), publish.call_args.args[0])
+            api.ZionAssetHiveFoliageLibrary.is_assembly = lambda mesh:True
+            with self.assertRaisesRegex(RuntimeError, '无法唯一识别'):
+                module.primary_import_mesh([part, main], variant)
+
+    def test_assembly_parts_include_asset_identity_and_part_number(self):
+        class Static:
+            def __init__(self,name):self.name=name
+            def get_name(self):return self.name
+        class Skinned(Static):pass
+        api=SimpleNamespace(StaticMesh=Static,SkeletalMesh=Skinned,PhysicsAsset=type('Physics',(),{}),Skeleton=type('Skeleton',(),{}))
+        variant={'name':'Black_Locust_01','objectStem':'2k68k58_01','assembly':True}
+        with patch.dict('sys.modules',{'unreal':api}):
+            for obj,expected in [(Static('SM_Part_001'),'SM_Env_Foliage_2k68k58_01_Part_001'),(Skinned('SK_Env_Foliage_2k68k58_01_Part_02'),'SK_Env_Foliage_2k68k58_01_Part_02')]:
+                self.assertEqual(module.geometry_path('/Game/NF',variant,obj),'/Game/NF/Black_Locust_01/Assembly/'+expected)
+
+    def test_third_party_and_zion_names_use_nf_before_texture_type(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "AO.png"
+            image.write_bytes(b"AO")
+            original = {"id": "2k68k58", "name": "Black Locust", "standardAssetTags": ["ThirdParty"],
+                "naniteFoliage": {"variants": [{"name": "Black_Locust_01", "variantKey": "01", "materials": [{"key": "g"}]}],
+                    "groups": [{"key": "g", "ownerVariant": "Black_Locust_01", "name": "Leaf", "role": "leaf", "textures": {"UV2AO": str(image)}}]}}
+            for zion, identifier in [(False,"2k68k58"),(True,"Black_Locust")]:
+                original["zionTags"] = ["Zion"] if zion else []
+                asset = module.apply_naming(original)
+                self.assertNotIn("objectStem", original["naniteFoliage"]["variants"][0])
+                self.assertEqual(module.variant_paths("/Game/NF",asset["naniteFoliage"]["variants"][0])[2],f"/Game/NF/Black_Locust_01/SKM/SK_Env_Foliage_{identifier}_01")
+                layout=module.resource_layout(asset,"/Game/NF")["g"]
+                self.assertTrue(layout["material"].endswith(f"MI_Env_Foliage_{identifier}_NF"))
+                self.assertTrue(layout["textures"]["UV2AO"].endswith(f"T_Env_Foliage_{identifier}_NF_WholePlantAO"))
+
+    def test_legacy_rename_keeps_object_identity_and_rejects_conflicts(self):
+        material=Mock()
+        material.get_path_name.return_value="/Game/NF/MI/Old.Old"
+        asset={"naniteFoliage":{"variants":[]}}
+        old={"g":{"material":"/Game/NF/MI/Old","textures":{}}}
+        new={"g":{"material":"/Game/NF/MI/New","textures":{}}}
+        for collision in (False,True):
+            api=SimpleNamespace(load_asset=lambda _:material,EditorAssetLibrary=SimpleNamespace(does_asset_exist=lambda p:p.endswith("Old") or collision))
+            with patch.dict("sys.modules",{"unreal":api}),patch.object(module,"resource_layout",side_effect=[old,new]),patch.object(module,"publish_assets",return_value=[material]) as publish,patch.object(module,"save_asset") as save:
+                if collision:
+                    with self.assertRaisesRegex(RuntimeError,"同时存在"):module.migrate_legacy_names(asset,"/Game/NF")
+                    publish.assert_not_called()
+                else:
+                    self.assertEqual(module.migrate_legacy_names(asset,"/Game/NF"),["/Game/NF/MI/New"])
+                    publish.assert_called_once_with([(material,"/Game/NF/MI/New")])
+                    save.assert_called_once_with(material)
+
     def test_first_usd_import_enables_native_slot_and_assembly_remapping(self):
         class Mesh:
             path = "/Game/Test/_Import/SK_Env_Foliage_Test_01"
@@ -178,7 +262,7 @@ class NaniteFoliageLayoutTests(unittest.TestCase):
             source.write_text("fixture", encoding="utf-8")
             variant = {"name": "Tree_01", "file": str(source), "windFile": str(source), "assembly": True,
                        "materials": [{"name": "Mesh_Mat", "key": "g"}]}
-            asset = {"naniteFoliage": {"version": 1, "variants": [variant], "groups": [{"key": "g", "role": "trunk", "textures": {}}]}}
+            asset = {"name": "Tree", "naniteFoliage": {"version": 1, "variants": [variant], "groups": [{"key": "g", "role": "trunk", "textures": {}}]}}
             unreal = SimpleNamespace(MaterialInstanceConstant=Material, MaterialEditingLibrary=editing,
                 load_asset=lambda value: parent if value in module.PARENTS.values() else material,
                 EditorAssetLibrary=SimpleNamespace(does_asset_exist=lambda _: True),
@@ -189,7 +273,7 @@ class NaniteFoliageLayoutTests(unittest.TestCase):
                         patch.object(module, "resource_layout", return_value={"g": {"material": "/Game/Test/MI/Tree", "textures": {}}}), \
                         patch.object(module, "import_variant", return_value=(mesh, [mesh])) as import_mesh, \
                         patch.object(module, "rebuild_physics_asset", return_value=[mesh, physics]) as rebuild, \
-                        patch.object(module, "save_asset") as save, patch.object(module, "cleanup_staging"):
+                        patch.object(module, "save_asset") as save, patch.object(module, "cleanup_staging"), patch.object(module, "migrate_legacy_names"):
                     asset["meshOverwritePolicy"] = policy
                     module.run_job({"asset": asset, "folder": "/Game/Test"})
                     saved = [call.args[0] for call in save.call_args_list]
