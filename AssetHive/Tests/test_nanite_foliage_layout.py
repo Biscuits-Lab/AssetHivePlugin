@@ -12,6 +12,46 @@ spec.loader.exec_module(module)
 
 
 class NaniteFoliageLayoutTests(unittest.TestCase):
+    def test_first_usd_import_enables_native_slot_and_assembly_remapping(self):
+        class Mesh:
+            path = "/Game/Test/_Import/SK_Env_Foliage_Test_01"
+            def get_name(self):
+                return "SK_Env_Foliage_Test_01"
+            def get_path_name(self):
+                return self.path
+        mesh = Mesh()
+        options, task = Mock(), Mock()
+        task.get_objects.return_value = [mesh]
+        unreal = SimpleNamespace(SkeletalMesh=Mesh, load_asset=Mock(side_effect=[None, mesh]),
+            UsdStageImportOptions=lambda: options, AssetImportTask=lambda: task, UsdStageAssetImportFactory=object,
+            ReplaceAssetPolicy=SimpleNamespace(REPLACE="replace"), AssetToolsHelpers=Mock())
+        def publish(*_):
+            mesh.path = "/Game/Test/Test_01/SKM/SK_Env_Foliage_Test_01"
+        with patch.dict("sys.modules", {"unreal": unreal}), patch.object(module, "prepare_stage", return_value="test.usda"), \
+                patch.object(module, "publish_geometry", side_effect=publish):
+            module.import_variant({"name": "Test_01"}, "/Game/Test", {"Grass": "/Game/MI.Grass"}, "derived")
+        options.set_editor_property.assert_any_call("merge_identical_material_slots", True)
+
+    def test_material_slot_merge_preserves_custom_splits(self):
+        def slots(*names):
+            return [SimpleNamespace(material_interface=SimpleNamespace(get_path_name=lambda name=name: name) if name else None)
+                    for name in names]
+        cases = [
+            ({}, {"Grass": "A"}, True),
+            ({"main": slots(*["A"] * 10), "part": slots("A")}, {"Grass": "A"}, True),
+            ({"main": slots("custom", "custom")}, {"Grass": "A"}, True),
+            ({"main": slots("trunk", "leaf")}, {"Trunk": "A", "Leaf": "B"}, True),
+            ({"main": slots("A", "A", "B", "B")}, {"Trunk": "A", "Leaf": "B"}, True),
+            ({"main": slots("A", "custom")}, {"Grass": "A"}, False),
+            ({"main": slots("A", None)}, {"Grass": "A"}, False),
+            ({"main": slots("A", "A", "custom")}, {"Trunk": "A", "Leaf": "B"}, False),
+            ({"main": slots("A"), "part": slots("A", "custom")}, {"Grass": "A"}, False),
+            ({"main": slots("A", "B")}, {"Shared1": "A", "Shared2": "A"}, False),
+        ]
+        for saved, source, expected in cases:
+            with self.subTest(saved=saved, source=source):
+                self.assertEqual(module.can_merge_material_slots(saved, source), expected)
+
     def test_shared_atlas_and_variant_specific_materials(self):
         with tempfile.TemporaryDirectory() as directory:
             paths = {}

@@ -9,7 +9,11 @@ PARENTS = {
     "leaf": "/Game/MaterialLibrary/Environment/MI_Foliage/MI_Env_NaniteFoliage_Leaf_VT",
     "trunk": "/Game/MaterialLibrary/Environment/MI_Foliage/MI_Env_NaniteFoliage_Trunk_VT",
 }
-SLOTS = {"Diffuse": "D", "Normal": "N", "ORM": "ORM", "SubsurfaceColor": "SSC"}
+SLOTS = {"Diffuse": "D", "Normal": "N", "ORM": "ORM", "SubsurfaceColor": "SSC", "UV2AO": "WholePlantAO"}
+
+
+def texture_parameter(slot):
+    return "WholePlantAO" if slot == "UV2AO" else slot + "_VT"
 
 
 def safe_name(value):
@@ -181,7 +185,7 @@ def import_texture(file, destination, name, slot, overwrite):
     texture.set_editor_property("virtual_texture_streaming", True)
     texture.set_editor_property("srgb", slot in {"Diffuse", "SubsurfaceColor"})
     texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_NORMALMAP if slot == "Normal"
-                                else unreal.TextureCompressionSettings.TC_MASKS if slot == "ORM" else unreal.TextureCompressionSettings.TC_DEFAULT)
+                                else unreal.TextureCompressionSettings.TC_MASKS if slot in {"ORM", "UV2AO"} else unreal.TextureCompressionSettings.TC_DEFAULT)
     # USDA 的法线来自源 USD 纹理，原始方向不额外翻转。
     if slot == "Normal":
         texture.set_editor_property("flip_green_channel", False)
@@ -225,8 +229,8 @@ def prepare_materials(asset, folder, force_groups):
         if update_material:
             parameters = {str(x) for x in unreal.MaterialEditingLibrary.get_texture_parameter_names(parent)}
             for slot in textures:
-                if slot + "_VT" not in parameters:
-                    raise RuntimeError(f"父材质缺少纹理参数：{slot}_VT")
+                if texture_parameter(slot) not in parameters:
+                    raise RuntimeError(f"父材质缺少纹理参数：{texture_parameter(slot)}")
             if not material:
                 material = unreal.AssetToolsHelpers.get_asset_tools().create_asset(name, material_folder, unreal.MaterialInstanceConstant, unreal.MaterialInstanceConstantFactoryNew())
             if not isinstance(material, unreal.MaterialInstanceConstant):
@@ -235,7 +239,7 @@ def prepare_materials(asset, folder, force_groups):
             unreal.MaterialEditingLibrary.clear_all_material_instance_parameters(material)
             unreal.MaterialEditingLibrary.set_material_instance_parent(material, parent)
             for slot, texture in textures.items():
-                parameter = slot + "_VT"
+                parameter = texture_parameter(slot)
                 unreal.MaterialEditingLibrary.set_material_instance_texture_parameter_value(material, parameter, texture)
             unreal.MaterialEditingLibrary.update_material_instance(material)
             save_asset(material)
