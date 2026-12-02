@@ -465,7 +465,7 @@ class SuitImportTests(unittest.TestCase):
         entry = {'kind':'staticMesh', 'key':'test:staticMesh:main', 'targetPath':'/Game/Characters/Monster/Test/SM_Test',
                  'sourcePath':__file__, 'config':{'family':'monster'},
                  'externalMaterials':{'WorldGridMaterial':'/Engine/EngineMaterials/WorldGridMaterial'}}
-        with patch.object(module, 'load', return_value=material), patch.object(module.unreal, 'MaterialInterface', object, create=True):
+        with patch.object(module, 'load', return_value=material), patch.object(module.unreal, 'MaterialInterface', object, create=True), patch.object(module.EAL, 'does_asset_exist', return_value=True, create=True):
             module.validate_entry(entry)
         with patch.object(module, 'load', return_value=None), patch.object(module.unreal, 'MaterialInterface', str, create=True):
             with self.assertRaises(RuntimeError): module.validate_entry(entry)

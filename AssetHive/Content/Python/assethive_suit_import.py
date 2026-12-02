@@ -30,7 +30,26 @@ def digest(value):
 
 
 def load(path):
-    return EAL.load_asset(path) if path and EAL.does_asset_exist(path) else None
+    if not path:
+        return None
+    if EAL.does_asset_exist(path):
+        return EAL.load_asset(path)
+    # Legacy public base materials may gain a variant number during cleanup.
+    # Stay inside the exact gender/body folder and accept only one typed match.
+    package = path.split('.', 1)[0]
+    match = re.fullmatch(ROOT + r'(Male|Female)_(\d{2})/Mesh/SK_\1\2/Materials/MI_\1\2_([A-Za-z]+)', package)
+    if not match:
+        return None
+    directory = package.rsplit('/', 1)[0]
+    expected = re.compile(r'MI_' + match[1] + match[2] + '_' + match[3] + r'_?0*1$', re.I)
+    matches = {}
+    for candidate in EAL.list_assets(directory, recursive=False, include_folder=False):
+        name = candidate.rsplit('/', 1)[-1].split('.')[0]
+        if expected.fullmatch(name):
+            obj = EAL.load_asset(candidate)
+            if isinstance(obj, unreal.MaterialInterface):
+                matches[obj.get_path_name()] = obj
+    return next(iter(matches.values())) if len(matches) == 1 else None
 
 
 def object_path(obj):
@@ -742,8 +761,11 @@ def validate_entry(entry, deleted_owners=()):
                 entry['externalMaterials'][slot] = path
             elif len(matches) > 1:
                 raise RuntimeError('公共材质存在多个匹配：' + slot + '；请整理 ' + directory)
-        if not path.startswith(('/Game/', '/Engine/')) or not isinstance(load(path), unreal.MaterialInterface):
+        material = load(path) if path.startswith(('/Game/', '/Engine/')) else None
+        if not isinstance(material, unreal.MaterialInterface):
             raise RuntimeError('指定的共享材质不存在或类型不正确：' + path)
+        if not EAL.does_asset_exist(path):
+            entry['externalMaterials'][slot] = object_path(material)
     if entry['kind'] != 'material' and not os.path.isfile(entry.get('sourcePath', '')):
         raise RuntimeError('Managed source missing: ' + entry.get('sourcePath', ''))
     if entry.get('retainedAuxiliarySlots') and entry.get('materialHandoff', {}).get('version') != 2:
