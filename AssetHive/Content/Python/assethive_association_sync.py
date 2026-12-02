@@ -69,6 +69,12 @@ def referenced_candidates(entry, entries, api):
 def prepare(job, api):
     if not job.get('associationSync') or job.get('_associationPrepared'):
         return
+    search_root = str(job.get('associationSearchPath') or '').strip().rstrip('/')
+    if str(job.get('associationSearchPath') or '').strip() and (not search_root or not job.get('pathOnly') or not re.fullmatch(r"""/Game(?:/[^\s.:"'<>|?*\\/]+)*""", search_root)):
+        raise RuntimeError('请填写 /Game 开头的 UE 文件夹路径，再重新查找。')
+    def in_scope(path):
+        package = str(path or '').split('.', 1)[0].casefold()
+        return not search_root or package.startswith(search_root.casefold() + '/')
     records = api.read_registry()
     entries = [entry for suit in job['suits'] for entry in suit['entries']]
     classes = {'texture': 'Texture2D', 'material': 'MaterialInstanceConstant',
@@ -77,7 +83,11 @@ def prepare(job, api):
     index = {}
     identities = {}
     registry = unreal.AssetRegistryHelpers.get_asset_registry()
-    for data in registry.get_assets_by_path('/Game', recursive=True):
+    candidates = registry.get_assets_by_path(search_root or '/Game', recursive=True)
+    if search_root:
+        job['associationSearchMessage'] = ('已查找文件夹及子文件夹：' + search_root if candidates else
+            '这个路径下没有找到 UE 资源，请检查路径；如果尚未导入，请使用“发送到 UE”。')
+    for data in candidates:
         kind = str(data.asset_class_path.asset_name)
         index.setdefault(kind, []).append((str(data.asset_name), str(data.package_name)))
         owner = str(data.get_tag_value(api.KEY) or '')
@@ -96,9 +106,9 @@ def prepare(job, api):
             for shared_key in shared_keys:
                 shared_paths.update(identities.get(shared_key, []))
                 shared_path = records.get(shared_key, {}).get('path')
-                if shared_path and api.load(shared_path):
+                if shared_path and in_scope(shared_path) and api.load(shared_path):
                     shared_paths.add(shared_path.split('.', 1)[0])
-            if known and api.load(known):
+            if known and in_scope(known) and api.load(known):
                 authoritative.add(known.split('.', 1)[0])
             if len(authoritative) > 1 and not shared_keys:
                 raise RuntimeError('同一资产存在多个已关联对象，请联系 TA 核对重复记录')
@@ -111,7 +121,7 @@ def prepare(job, api):
             if references and not authoritative:
                 matches = references
             # Include the exact planned destination, even when its name is historical.
-            if not authoritative and api.load(old_path) and old_path not in matches:
+            if not authoritative and in_scope(old_path) and api.load(old_path) and old_path not in matches:
                 matches.append(old_path)
             if shared_paths:
                 # Explicit shared membership is the proof, never equal names.

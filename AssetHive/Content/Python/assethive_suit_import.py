@@ -2027,7 +2027,7 @@ def apply_job(job):
 
 def suit_status(job):
     if job.get('capabilityProbe'):
-        capabilities = ['characterPublicMaterialsV1', 'characterStatusV2', 'characterLinkOnlyV1', 'characterLodResetV2', 'characterBlockoutV1', 'characterBlockoutInstancesV2', 'characterShadingMaskV1', 'characterMaterialHandoffV1', 'characterMaterialHandoffV2', 'characterAssociationSyncV1', 'characterPathAssociationV1', 'characterSharedReferencesV1']
+        capabilities = ['characterAssociationSearchPathV1', 'characterPublicMaterialsV1', 'characterStatusV2', 'characterLinkOnlyV1', 'characterLodResetV2', 'characterBlockoutV1', 'characterBlockoutInstancesV2', 'characterShadingMaskV1', 'characterMaterialHandoffV1', 'characterMaterialHandoffV2', 'characterAssociationSyncV1', 'characterPathAssociationV1', 'characterSharedReferencesV1']
         library = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
         if library and hasattr(library, 'query_character_status_assets'):
             capabilities.append('characterStatusV3')

@@ -11,15 +11,15 @@ spec.loader.exec_module(module)
 
 
 class AssociationSyncTests(unittest.TestCase):
-    def prepare(self, entries, objects, records=None, path_only=False):
+    def prepare(self, entries, objects, records=None, path_only=False, search_path=''):
         rows = [types.SimpleNamespace(asset_class_path=types.SimpleNamespace(asset_name=obj.get_class().get_name()),
                                       asset_name=path.rsplit('/', 1)[-1], package_name=path,
                                       get_tag_value=lambda key, obj=obj: obj.owner) for path, obj in objects.items()]
-        module.unreal.AssetRegistryHelpers = types.SimpleNamespace(get_asset_registry=lambda: types.SimpleNamespace(get_assets_by_path=lambda *args, **kwargs: rows))
+        module.unreal.AssetRegistryHelpers = types.SimpleNamespace(get_asset_registry=lambda: types.SimpleNamespace(get_assets_by_path=lambda root, **kwargs: [row for row in rows if str(row.package_name).startswith(root + '/')]))
         api = types.SimpleNamespace(read_registry=lambda: records or {}, KEY='owner', load=objects.get,
                                     EAL=types.SimpleNamespace(get_metadata_tag=lambda obj, key: obj.owner),
                                     legacy_blockout_key_matches=lambda *args: False, receipt=lambda obj: {}, object_path=lambda obj: obj.get_path_name())
-        job = {'associationSync': True, 'pathOnly': path_only, 'suits': [{'entries': entries}]}
+        job = {'associationSync': True, 'pathOnly': path_only, 'associationSearchPath': search_path, 'suits': [{'entries': entries}]}
         module.prepare(job, api)
         return job
 
@@ -133,6 +133,40 @@ class AssociationSyncTests(unittest.TestCase):
         objects['/Game/Old/T_First_BaseColor'].owner = 'foreign'
         self.prepare(entries, objects)
         self.assertIn('另一个', entries[0]['associationError'])
+
+
+class ScopedAssociationTests(unittest.TestCase):
+    prepare = AssociationSyncTests.prepare
+    entry = AssociationSyncTests.entry
+    obj = AssociationSyncTests.obj
+    referenced_objects = AssociationSyncTests.referenced_objects
+
+    def test_scope_disambiguates_names_and_ignores_old_receipt_outside_folder(self):
+        entry = self.entry()
+        self.prepare([entry], {'/Game/A/T_Current_D': self.obj(), '/Game/B/T_Current_D': self.obj('one:D')},
+                     {'one:D': {'path': '/Game/B/T_Current_D'}}, path_only=True, search_path='/Game/A')
+        self.assertEqual(entry['associationExistingPath'], '/Game/A/T_Current_D')
+
+    def test_empty_folder_does_not_fall_back_to_planned_destination_or_shared_receipt(self):
+        entry = self.entry()
+        entry['associationReferenceKeys'] = ['one:D', 'two:D']
+        job = self.prepare([entry], {entry['targetPath']: self.obj(), '/Game/Else/T': self.obj('two:D')},
+                           {'two:D': {'path': '/Game/Else/T'}}, path_only=True, search_path='/Game/Empty')
+        self.assertNotIn('associationExistingPath', entry)
+        self.assertIn('没有找到 UE 资源', job['associationSearchMessage'])
+
+    def test_recursive_scope_follows_actual_shared_references_outside_folder(self):
+        entries, objects = self.referenced_objects()
+        objects['/Game/Selected/Mesh/SM_Second'] = objects.pop('/Game/Old/SM_Second')
+        self.prepare(entries, objects, path_only=True, search_path='/Game/Selected')
+        self.assertEqual(entries[2]['associationExistingPath'], '/Game/Selected/Mesh/SM_Second')
+        self.assertEqual(entries[1]['associationExistingPath'], '/Game/Old/MI_First')
+        self.assertEqual(entries[0]['associationExistingPath'], '/Game/Old/T_First_BaseColor')
+
+    def test_invalid_scope_is_not_treated_as_full_project_lookup(self):
+        for path in ['/', 'D:/Project/Content', '/Game/../Other', '/Game/A.Asset']:
+            with self.assertRaisesRegex(RuntimeError, '/Game'):
+                self.prepare([self.entry()], {}, path_only=True, search_path=path)
 
 
 if __name__ == '__main__':

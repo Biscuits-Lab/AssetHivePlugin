@@ -39,8 +39,8 @@ def inspect(job):
     # Each entry must have a row even when one destination was not found.
             rows.append(row)
     token = uuid.uuid4().hex
-    store.atomic_json(store.check_dir(token) / 'locations.json', {'at': time.time(), 'entries': rows})
-    return {'entries': rows, 'inspectToken': token}
+    store.atomic_json(store.check_dir(token) / 'locations.json', {'at': time.time(), 'entries': rows, 'associationSearchMessage': job.get('associationSearchMessage', '')})
+    return {'entries': rows, 'inspectToken': token, 'associationSearchMessage': job.get('associationSearchMessage', '')}
 
 
 def apply(job):
@@ -85,7 +85,7 @@ def apply(job):
         changed = True
     if changed:
         store.write_links(links)
-    return {'entries': rows, 'inspectToken': job['inspectToken']}
+    return {'entries': rows, 'inspectToken': job['inspectToken'], 'associationSearchMessage': state.get('associationSearchMessage', '')}
 
 
 def run(job):
