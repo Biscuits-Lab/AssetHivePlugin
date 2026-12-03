@@ -65,6 +65,17 @@ class SharedReferenceTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'归属'):module.plan(self.entry,self.previous,{},self.api)
         self.assertEqual(self.saved,[])
 
+    def test_confirmed_alias_location_does_not_require_association_again(self):
+        records={'old:mi':{'kind':'material','path':self.old.path+'.MI','pathOnly':True}}
+        updates=module.plan(self.entry,{},records,self.api)
+        self.assertEqual(len(updates),2)
+        self.old.owner='another:mi'
+        with self.assertRaisesRegex(RuntimeError,'归属'):module.plan(self.entry,{},records,self.api)
+
+    def test_unconfirmed_record_is_not_proof_for_unowned_copy(self):
+        records={'old:mi':{'kind':'material','path':self.old.path}}
+        with self.assertRaisesRegex(RuntimeError,'尚未确认'):module.plan(self.entry,{},records,self.api)
+
     def test_changed_binding_is_not_overwritten(self):
         updates=module.plan(self.entry,self.previous,{},self.api)
         other=Obj('/Game/Other/MI','MaterialInstanceConstant')

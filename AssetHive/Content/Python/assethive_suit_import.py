@@ -104,6 +104,33 @@ def same_entry_content(saved, entry):
                     ('sourceHash', 'skeletonPath', 'materials', 'externalMaterials', 'textures', 'heroSharedRoles')))
 
 
+def shared_weapon_matches(obj, entry, records, planned):
+    """Reuse an identical static weapon without transferring its UE ownership."""
+    import assethive_association_sync
+    import assethive_content_compare
+    from types import SimpleNamespace
+    api = SimpleNamespace(**globals())
+    try:
+        if not assethive_association_sync.same_source_weapon(entry, obj, api):
+            return False
+        saved = receipt(obj)
+        # Source hash and successful import settings are independent of the
+        # consuming character. Binding identity is checked against live slots.
+        comparable = {**entry, 'key': saved.get('key')}
+        for field in ('materials', 'externalMaterials'):
+            comparable[field] = saved.get(field)
+        if not same_entry_content(saved, comparable):
+            return False
+        if assethive_content_compare.mesh_material_changes(obj, entry, records, planned, api):
+            return False
+        if lod_reset_pending(obj, entry):
+            return False
+        report = lod_policy_report(obj, entry) or {}
+        return not (report.get('pending') or report.get('missingManual'))
+    except Exception:
+        return False
+
+
 def same_mesh_source(saved, entry):
     """Appearance and LOD changes do not require importing base geometry again."""
     if entry.get('kind') not in ('staticMesh', 'skeletalMesh'):
@@ -119,7 +146,7 @@ def same_mesh_source(saved, entry):
             == {key: value for key, value in entry.get('config', {}).items() if key not in independent})
 
 
-def preserve_existing_character_layout(entry, previous):
+def preserve_existing_character_layout(entry, previous, resolved_path=None):
     """New Monster/NPC directory rules apply to new assets, not implicit moves."""
     if entry.get('monsterWeaponNamingVersion') == 1 and not previous.get('associationCanonicalPath'):
         old = previous.get('targetPath', '')
@@ -127,8 +154,14 @@ def preserve_existing_character_layout(entry, previous):
         corrected = re.sub(r'^(MI|T)_(?!WP_)', r'\1_WP_', name)
         if old and corrected != name and directory + '/' + corrected == entry.get('targetPath'):
             return
+    # A receipt may outlive its linked object (or point at another resource).
+    # Keep the layout of the object we resolved, never move a different object
+    # into the old association just because its canonical name matches.
+    if (resolved_path and previous.get('associationExistingPath')
+            and not same_ue_package(resolved_path, previous['associationExistingPath'])):
+        return
     associated = (previous.get('associationCanonicalPath'), previous.get('associationExistingPath'))
-    if previous.get('associationCanonicalPath') and (entry.get('targetPath') in associated or entry.get('weaponPreviousPath') in associated) and previous.get('associationExistingPath'):
+    if previous.get('associationCanonicalPath') and any(entry.get(field) in associated for field in ('targetPath', 'weaponPreviousPath', 'familyCanonicalPath')) and previous.get('associationExistingPath'):
         entry['associationCanonicalPath'] = previous['associationCanonicalPath']
         entry['associationExistingPath'] = previous['associationExistingPath']
         entry['targetPath'] = previous['associationExistingPath']
@@ -985,7 +1018,25 @@ def normalize_character_lod_policy(job):
                     config.pop(key, None)
 
 
+def associated_directory_is_local(canonical, existing):
+    # An individual public material link is not a folder relocation. Material
+    # siblings may follow a legacy directory only inside their own character.
+    if not canonical.rsplit('/', 1)[-1].startswith(('MI_', 'M_')):
+        return True
+    root, separator, _ = canonical.partition('/Mesh/')
+    if separator:
+        # Hero outfits have an additional /Mesh/<outfit> layer.
+        if '/Hero/' in root:
+            remainder = canonical.split('/Mesh/', 1)[1]
+            root += '/Mesh/' + remainder.split('/', 1)[0]
+        return existing.casefold().startswith(root.casefold() + '/')
+    return canonical.rsplit('/', 1)[0].casefold() == existing.rsplit('/', 1)[0].casefold()
+
+
 def inspect(job):
+    from types import SimpleNamespace
+    import assethive_association_sync as association_rules
+    association_api = SimpleNamespace(**globals())
     normalize_character_lod_policy(job)
     normalize_monster_weapon_names(job)
     if job.get('associationSync'):
@@ -999,13 +1050,13 @@ def inspect(job):
     directories = {}
     for saved in records.values():
         canonical, existing = saved.get('associationCanonicalPath'), saved.get('associationExistingPath')
-        if canonical and existing:
+        if canonical and existing and associated_directory_is_local(canonical, existing):
             directories.setdefault(canonical.rsplit('/', 1)[0], set()).add(existing.rsplit('/', 1)[0])
     for suit in job['suits']:
         for entry in suit['entries']:
             directory, _, name = entry['targetPath'].rpartition('/')
             destinations = directories.get(directory, set())
-            if len(destinations) == 1:
+            if len(destinations) == 1 and not entry.get('destinationExplicit'):
                 inherited = next(iter(destinations)) + '/' + name
                 previous = records.get(entry['key'], {})
                 # Repeat sends of a newly created sibling retain that inherited
@@ -1081,7 +1132,11 @@ def inspect(job):
     for _, entry in resources:
         previous = records.get(entry['key'], {})
         obj = load(previous.get('path'))
-        if obj and (str(EAL.get_metadata_tag(obj, KEY)) == entry['key'] or previous.get('linkOnly') and not str(EAL.get_metadata_tag(obj, KEY))):
+        if obj and (str(EAL.get_metadata_tag(obj, KEY)) == entry['key'] or previous.get('linkOnly') and not str(EAL.get_metadata_tag(obj, KEY))
+                    or association_rules.blockout_slot_transition(entry, obj, planned.values(), association_api)
+                    or association_rules.reuse_slot_material(entry, obj, planned.values(), association_api)
+                    or previous.get('sharedMeshOwner') == str(EAL.get_metadata_tag(obj, KEY))
+                    and shared_weapon_matches(obj, entry, records, planned)):
             located[entry['key']] = [obj]
         elif previous:
             unresolved.append(entry['key'])
@@ -1119,12 +1174,28 @@ def inspect(job):
                     raise RuntimeError('多个旧 AssetHive 归属对象符合当前资源，不能自动选择')
             obj = matches[0] if matches else target_obj or (legacy_matches[0] if legacy_matches else None)
             previous = records.get(entry['key'], {})
+            previous_obj = load(previous.get('path'))
+            previous_owner = str(EAL.get_metadata_tag(previous_obj, KEY) or '') if previous_obj else ''
+            shared_keys = set(entry.get('sharedReferenceKeys', [])) | set(entry.get('associationReferenceKeys', []))
+            if (previous_owner and previous_owner not in shared_keys | {entry['key']}
+                    and not association_rules.blockout_slot_transition(entry, previous_obj, planned.values(), association_api)
+                    and not association_rules.reuse_slot_material(entry, previous_obj, planned.values(), association_api)
+                    and not legacy_export_matches(entry, previous_owner, receipt(previous_obj))):
+                # The old link now belongs to a different resource. It is not
+                # evidence that this entry was deleted, nor a baseline to reuse.
+                previous = {}
             # Existence is independent of material/rig validation. A blocked
             # existing mesh must not be advertised as a new import.
             if obj:
                 row.update(path=object_path(obj), action='updated')
-                preserve_existing_character_layout(entry, receipt(obj, previous) or previous)
+                preserve_existing_character_layout(entry, previous if previous.get('linkOnly') else receipt(obj, previous) or previous, object_path(obj))
                 row['targetPath'] = entry['targetPath']
+                if entry.get('kind') == 'material' and entry.get('materialType') == '':
+                    import assethive_content_compare
+                    from types import SimpleNamespace
+                    assethive_content_compare.inherit_material_type(obj, entry, SimpleNamespace(**globals()))
+                    if entry.get('materialType'):
+                        row['materialType'] = entry['materialType']
             elif previous:
                 row.update(action='restore')
             if (previous.get('linkedSkeletonPath') and entry.get('config', {}).get('ownSkeleton')
@@ -1139,6 +1210,11 @@ def inspect(job):
                 if not catalog or not hasattr(catalog, 'get_link_skeleton_bones'):
                     raise RuntimeError('请更新正式插件，以验证已关联模型的骨架')
                 entry['targetBones'] = json.loads(catalog.get_link_skeleton_bones(load(entry['skeletonPath'])))
+            if association_rules.reuse_slot_material(entry, obj, planned.values(), association_api):
+                row.update(action='unchanged', reuseSlotMaterial=True,
+                           message='沿用已对应的材质，不新建黑色材质。')
+                rows.append(row)
+                continue
             validate_entry(entry, deleted_owners)
             if obj:
                 check_existing_mesh_slots(obj, entry, previous)
@@ -1149,15 +1225,20 @@ def inspect(job):
                 if key != entry['key']:
                     old = receipt(obj) or records.get(key, {})
                     shared_adoption = job.get('associationSync') and key in entry.get('associationReferenceKeys', [])
-                    if key and not shared_adoption and not legacy_export_matches(entry, key, old):
+                    shared_weapon = bool(key and shared_weapon_matches(obj, entry, records, planned))
+                    blockout_transition = association_rules.blockout_slot_transition(entry, obj, planned.values(), association_api)
+                    if key and not blockout_transition and not shared_weapon and not shared_adoption and not legacy_export_matches(entry, key, old):
                         raise RuntimeError('此目标属于另一个库资产，不能覆盖')
                     legacy_blockout = legacy_blockout_key_matches(entry, key, old)
-                    if legacy_blockout or key and key.split(':', 1)[0] in deleted_owners:
+                    if shared_weapon:
+                        row.update(action='unchanged', sharedMeshOwner=key,
+                                   message='与已有武器的模型和材质相同，直接共用，无需重复发送。')
+                    elif legacy_blockout or blockout_transition or key and key.split(':', 1)[0] in deleted_owners:
                         saved = reassociated_receipt(old, key, entry['key'])
                         same = all(saved.get(field) == entry.get(field) for field in
                                    ('sourceHash', 'config', 'skeletonPath', 'textures', 'materials', 'externalMaterials'))
                         row.update(action='relinked' if same else 'updated', oldKey=key,
-                                   message='本次更新旧版 Blockout 记录，保留原材质对象' if legacy_blockout else '旧库资产已删除，已自动匹配；确认发送后重新关联')
+                                   message='将更新这个槽的旧 Blockout 材质，保留原位置。' if legacy_blockout or blockout_transition else '旧库资产已删除，已自动匹配；确认发送后重新关联')
                         if entry['kind'] == 'material':
                             current = current_material_values(obj, entry)
                             row['currentMaterial'] = current
@@ -1173,6 +1254,14 @@ def inspect(job):
                     # desktop fingerprint was computed. Compare actual fields.
                     same_fingerprint = not entry.get('materialHandoff') and saved.get('fingerprint') == entry['fingerprint']
                     row['action'] = 'unchanged' if same_fingerprint or same_entry_content(saved, entry) else 'updated'
+                    if row['action'] == 'updated':
+                        row['message'] = '将更新已关联位置，不会新增一份。'
+                        if entry['kind'] == 'texture':
+                            describe_texture_update(obj, entry, saved, row)
+                        else:
+                            import assethive_content_compare
+                            from types import SimpleNamespace
+                            assethive_content_compare.describe(obj, entry, records, planned, row, SimpleNamespace(**globals()))
                     if entry['kind'] in ('staticMesh', 'skeletalMesh'):
                         reset_pending = lod_reset_pending(obj, entry)
                         lod_report = None if reset_pending else lod_policy_report(obj, entry)
@@ -1223,6 +1312,8 @@ def inspect(job):
             row['skeletonPath'] = entry.get('skeletonPath', '')
             row['skeletonAddedBones'] = entry.get('skeletonAddedBones', [])
             row['submissionWarnings'] = skeleton_submission_warnings(entry, skeleton_warnings)
+        if entry.get('config', {}).get('untexturedBlack') and row['status'] not in ('blocked', 'failed'):
+            row['message'] = '未找到贴图，使用黑色材质实例'
         rows.append(row)
     missing = {row['key'] for row in rows if row['status'] == 'missing'}
     row_by_key = {row['key']: row for row in rows}
@@ -1272,7 +1363,7 @@ def inspect(job):
     shared_api.owned_objects = lambda keys: {key: shared_index.get(key, []) for key in keys}
     for _, entry in resources:
         row = row_by_key[entry['key']]
-        if row['status'] == 'blocked' or entry['kind'] not in ('texture', 'material'):
+        if row['status'] == 'blocked' or row.get('reuseSlotMaterial') or entry['kind'] not in ('texture', 'material'):
             continue
         previous = records.get(entry['key'], {})
         entry['associationReferencePaths'] = sorted(set(entry.get('associationReferencePaths', [])) | set(previous.get('associationReferencePaths', [])))
@@ -1629,7 +1720,47 @@ def import_file(entry, destination):
     return obj
 
 
-def apply_texture(obj, entry):
+_texture_source_hashes = {}
+
+
+def texture_source_matches(obj, entry, saved=None):
+    return entry.get('kind') == 'texture' and imported_source_matches(obj, entry, saved)
+
+
+def imported_source_matches(obj, entry, saved=None):
+    """Use a successful receipt or UE's recorded import hash, never a name match."""
+    if not obj or not entry.get('sourceHash'):
+        return False
+    if (saved or {}).get('sourceHash') == entry['sourceHash']:
+        return True
+    try:
+        data = EAL.find_asset_data(object_path(obj))
+        sources = json.loads(data.get_tag_value('AssetImportData') or '[]')
+        if len(sources) != 1:
+            return False
+        imported = sources[0].get('FileMD5', '').lower()
+        if not re.fullmatch(r'[0-9a-f]{32}', imported):
+            return False
+        path = entry['sourcePath']
+        stat = os.stat(path)
+        cache_key = (path, stat.st_size, stat.st_mtime_ns, entry['sourceHash'])
+        hashes = _texture_source_hashes.get(cache_key)
+        if hashes is None:
+            sha, md5 = hashlib.sha256(), hashlib.md5()
+            with open(path, 'rb') as source:
+                for block in iter(lambda: source.read(1024 * 1024), b''):
+                    sha.update(block)
+                    md5.update(block)
+            hashes = (sha.hexdigest(), md5.hexdigest())
+            if len(_texture_source_hashes) >= 256:
+                _texture_source_hashes.clear()
+            _texture_source_hashes[cache_key] = hashes
+        return hashes == (entry['sourceHash'], imported)
+    except (AttributeError, OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return False
+
+
+def texture_properties(entry):
     channel = entry['channel']
     properties = {
         'compression_settings': unreal.TextureCompressionSettings.TC_NORMALMAP if channel == 'N'
@@ -1649,7 +1780,30 @@ def apply_texture(obj, entry):
         properties.update(virtual_texture_streaming=True, max_texture_size=2048,
                           lod_group=unreal.TextureGroup.TEXTUREGROUP_WORLD_NORMAL_MAP if channel == 'N' else unreal.TextureGroup.TEXTUREGROUP_WORLD,
                           lossy_compression_amount=unreal.TextureLossyCompressionAmount.TLCA_LOW if channel in ('D', 'N') else unreal.TextureLossyCompressionAmount.TLCA_MEDIUM)
-    changed = {name: value for name, value in properties.items() if obj.get_editor_property(name) != value}
+    return properties
+
+
+def texture_setting_changes(obj, entry):
+    return {name: value for name, value in texture_properties(entry).items() if obj.get_editor_property(name) != value}
+
+
+def describe_texture_update(obj, entry, saved, row):
+    if not texture_source_matches(obj, entry, saved):
+        return
+    changes = texture_setting_changes(obj, entry)
+    row['repairSettings'] = bool(changes)
+    labels = {'compression_settings': '压缩方式', 'srgb': '颜色空间', 'lod_group': '贴图分组',
+              'virtual_texture_streaming': 'VT 开关', 'max_texture_size': '最大尺寸', 'lod_bias': '清晰度等级',
+              'mip_gen_settings': '缩小贴图设置', 'compression_no_alpha': '透明通道',
+              'lossy_compression_amount': '压缩质量', 'address_x': '横向平铺', 'address_y': '纵向平铺',
+              'flip_green_channel': '法线方向'}
+    row['action'] = 'updated' if changes else 'unchanged'
+    row['message'] = ('图片内容相同，只调整设置：' + '、'.join(labels.get(name, name) for name in changes)
+                      if changes else '图片内容和设置相同，无需发送。')
+
+
+def apply_texture(obj, entry):
+    changed = texture_setting_changes(obj, entry)
     # UObject.set_editor_properties issues one Pre/PostEditChange for the batch.
     # Individual setters rebuild texture resources repeatedly, even for unchanged values.
     if changed:
@@ -1786,6 +1940,15 @@ def apply_job(job):
                 row['status'] = 'skipped' if row['status'] != 'blocked' else 'blocked'
                 continue
             try:
+                if row.get('reuseSlotMaterial'):
+                    obj = load(row['path'])
+                    import assethive_association_sync as association_rules
+                    from types import SimpleNamespace
+                    if not association_rules.reuse_slot_material(entry, obj, by_key.values(), SimpleNamespace(**globals())):
+                        raise RuntimeError('模型的材质对应已变化，请重新检查。')
+                    resolved[key] = obj
+                    row['status'] = 'unchanged'
+                    continue
                 dependencies = entry.get('textures', {}) if entry['kind'] == 'material' else entry.get('materials', {})
                 if entry.get('materialHandoff') and entry.get('adoptStaticMaterials') is False:
                     for dep in dependencies.values():
@@ -1841,6 +2004,10 @@ def apply_job(job):
                         previous_receipt = receipt(obj, records.get(key))
                         if row.get('oldKey'):
                             previous_receipt = reassociated_receipt(previous_receipt, row['oldKey'], key)
+                        if row.get('repairParent') or row.get('repairSettings'):
+                            # A location receipt is not proof of the current parent.
+                            # Initialize switches again before rebinding textures.
+                            previous_receipt = {**previous_receipt, 'config': {}}
                         if previous_receipt.get('config', {}).get('parentPath') != entry['config']['parentPath']:
                             MEL.set_material_instance_parent(obj, parent)
                         vt_rebind = material_vt_switch_mismatch(obj, entry)
@@ -1890,11 +2057,12 @@ def apply_job(job):
                         stage = time.perf_counter()
                         # Keep base geometry/skin for appearance and LOD-only updates.
                         prior = receipt(obj, records.get(key)) if obj else {}
-                        lod_only = bool(obj and same_mesh_source(prior, entry) and not entry.get('skeletonParentChanges'))
+                        lod_only = bool(obj and same_mesh_source(prior, entry) and not entry.get('skeletonParentChanges') and not row.get('repairImportSettings'))
                         reset = bool(obj and entry['kind'] in ('staticMesh', 'skeletalMesh') and lod_reset_pending(obj, entry))
                         if reset:
                             reset_model_lods(obj, entry)
-                        if not lod_only:
+                        same_texture = texture_source_matches(obj, entry, prior)
+                        if not lod_only and not same_texture:
                             obj = import_file(entry, destination)
                         if entry['kind'] in ('staticMesh', 'skeletalMesh'):
                             if (not lod_only and entry.get('config', {}).get('ignoreEmbeddedLods')
@@ -1909,7 +2077,7 @@ def apply_job(job):
                         # Material repair and a missing artist LOD can coexist.
                         apply_model_lods(obj, entry, receipt(obj, records.get(key)))
                     if entry['kind'] == 'texture':
-                        if old_config != entry['config']:
+                        if old_config != entry['config'] or row.get('repairSettings'):
                             stage = time.perf_counter()
                             apply_texture(obj, entry)
                             timings['textureSettingsMs'] += round((time.perf_counter() - stage) * 1000)
@@ -2004,6 +2172,9 @@ def apply_job(job):
                     next_record['linkRevision'] = records[key]['linkRevision']
                 if row['action'] == 'unchanged' and records.get(key, {}).get('linkOnly'):
                     next_record = records[key]
+                if row.get('sharedMeshOwner'):
+                    next_record = {**next_record, 'sharedMeshOwner': row['sharedMeshOwner'],
+                                   'linkOnly': True, 'pathOnly': True}
                 old_key = row.get('oldKey')
                 removed_old_record = bool(old_key and old_key != key and old_key in records)
                 if old_key and old_key != key:
@@ -2061,7 +2232,8 @@ def suit_status(job):
     for key, value in records.items():
         found = by_key.get(key, [])
         known = by_path.get(str(value.get('path') or '').split('.')[0].lower())
-        if not found and known and value.get('linkOnly') and not known['key']:
+        if not found and known and value.get('linkOnly') and (not known['key'] or
+                value.get('kind') == 'staticMesh' and value.get('sharedMeshOwner') == known['key']):
             found = [known['path']]
         rows.append({'key': key, 'assetId': value['assetId'], 'kind': value.get('kind', ''),
                      'name': value.get('name', ''), 'partSlot': value.get('partSlot', ''),

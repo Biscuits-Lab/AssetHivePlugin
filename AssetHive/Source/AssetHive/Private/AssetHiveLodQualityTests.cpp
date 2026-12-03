@@ -28,6 +28,53 @@ bool FAssetHiveLodStructureTest::RunTest(const FString& Parameters)
 #endif
 
 #if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetHivePartitionTest, "AssetHive.LOD.PiecePartition", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FAssetHivePartitionTest::RunTest(const FString& Parameters)
+{
+    FMeshDescription Mesh;
+    FStaticMeshAttributes A(Mesh); A.Register();
+    A.GetVertexInstanceUVs().SetNumChannels(2);
+    const auto Group = Mesh.CreatePolygonGroup();
+    A.GetPolygonGroupMaterialSlotNames()[Group] = TEXT("Accessory");
+    TArray<AssetHiveStaticLodReduction::FPiecePolygons> Pieces;
+    for (int32 P = 0; P < 128; ++P) {
+        TArray<FVertexInstanceID> Corners;
+        for (int32 C = 0; C < 3; ++C) {
+            const auto V = Mesh.CreateVertex();
+            A.GetVertexPositions()[V] = FVector3f(P*10+C%2, C/2, 0);
+            const auto I = Mesh.CreateVertexInstance(V); Corners.Add(I);
+            A.GetVertexInstanceNormals()[I] = FVector3f(0,0,1);
+            A.GetVertexInstanceTangents()[I] = FVector3f(1,0,0);
+            A.GetVertexInstanceBinormalSigns()[I] = -1;
+            A.GetVertexInstanceColors()[I] = FVector4f(P/128.f, C/3.f, .5f, 1);
+            A.GetVertexInstanceUVs().Set(I, 0, FVector2f(P, C));
+            A.GetVertexInstanceUVs().Set(I, 1, FVector2f(C, P));
+        }
+        AssetHiveStaticLodReduction::FPiecePolygons Piece; Piece.Index = P;
+        Piece.Polygons.Add(Mesh.CreatePolygon(Group, Corners)); Pieces.Add(MoveTemp(Piece));
+    }
+    int32 Count = 0; int64 Copies = 0;
+    AssetHiveStaticLodReduction::VisitPieces(Mesh, Pieces, [&](const FMeshDescription& Piece, int32 Index) {
+        ++Count; const FStaticMeshConstAttributes B(Piece);
+        TestEqual(TEXT("One triangle per accessory"), Piece.Triangles().Num(), 1);
+        TestEqual(TEXT("Two UV channels"), B.GetVertexInstanceUVs().GetNumChannels(), 2);
+        for (auto I : Piece.VertexInstances().GetElementIDs()) {
+            const auto UV = B.GetVertexInstanceUVs().Get(I, 0);
+            TestEqual(TEXT("Original UV owner"), UV.X, float(Index));
+            TestEqual(TEXT("Second UV channel retained"), B.GetVertexInstanceUVs().Get(I, 1), FVector2f(UV.Y, UV.X));
+            TestEqual(TEXT("Vertex colour retained"), B.GetVertexInstanceColors()[I], FVector4f(Index/128.f, UV.Y/3.f, .5f, 1));
+            TestEqual(TEXT("Normal retained"), B.GetVertexInstanceNormals()[I], FVector3f(0,0,1));
+            TestEqual(TEXT("Handedness retained"), B.GetVertexInstanceBinormalSigns()[I], -1.f);
+        }
+        for (auto G : Piece.PolygonGroups().GetElementIDs()) TestEqual(TEXT("Material slot retained"), B.GetPolygonGroupMaterialSlotNames()[G], FName(TEXT("Accessory")));
+    }, &Copies);
+    TestEqual(TEXT("No missing or duplicated pieces"), Count, 128);
+    TestTrue(TEXT("Partition avoids full character copies for each accessory"), Copies < 128*128/4);
+    return true;
+}
+#endif
+
+#if WITH_DEV_AUTOMATION_TESTS
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetHiveComponentReductionTest, "AssetHive.LOD.ComponentReduction", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FAssetHiveComponentReductionTest::RunTest(const FString& Parameters)
 {

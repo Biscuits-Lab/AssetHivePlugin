@@ -11,6 +11,10 @@ spec.loader.exec_module(module)
 
 
 class AssociationSyncTests(unittest.TestCase):
+    def test_repeated_outfit_prefix_is_canonical_but_other_variants_are_distinct(self):
+        self.assertEqual(module.identity('T_M01_Medium005_M01_Medium005_Example_Head_D'), module.identity('T_M01_Medium005_Example_Head_D'))
+        self.assertNotEqual(module.identity('T_M01_Medium005_M01_Medium006_Example_Head_D'), module.identity('T_M01_Medium005_Example_Head_D'))
+        self.assertNotEqual(module.identity('T_Example_01_D'), module.identity('T_Example_02_D'))
     def prepare(self, entries, objects, records=None, path_only=False, search_path=''):
         rows = [types.SimpleNamespace(asset_class_path=types.SimpleNamespace(asset_name=obj.get_class().get_name()),
                                       asset_name=path.rsplit('/', 1)[-1], package_name=path,
@@ -18,7 +22,8 @@ class AssociationSyncTests(unittest.TestCase):
         module.unreal.AssetRegistryHelpers = types.SimpleNamespace(get_asset_registry=lambda: types.SimpleNamespace(get_assets_by_path=lambda root, **kwargs: [row for row in rows if str(row.package_name).startswith(root + '/')]))
         api = types.SimpleNamespace(read_registry=lambda: records or {}, KEY='owner', load=objects.get,
                                     EAL=types.SimpleNamespace(get_metadata_tag=lambda obj, key: obj.owner),
-                                    legacy_blockout_key_matches=lambda *args: False, receipt=lambda obj: {}, object_path=lambda obj: obj.get_path_name())
+                                    legacy_blockout_key_matches=lambda *args: False, receipt=lambda obj: {}, object_path=lambda obj: obj.get_path_name(),
+                                    imported_source_matches=lambda obj, entry, receipt: bool(entry.get('sourceHash') and entry['sourceHash'] == getattr(obj, 'source_hash', None)))
         job = {'associationSync': True, 'pathOnly': path_only, 'associationSearchPath': search_path, 'suits': [{'entries': entries}]}
         module.prepare(job, api)
         return job
@@ -28,6 +33,73 @@ class AssociationSyncTests(unittest.TestCase):
 
     def obj(self, owner=''):
         return types.SimpleNamespace(owner=owner, get_class=lambda: types.SimpleNamespace(get_name=lambda: 'Texture2D'))
+
+
+    def weapon_entry(self, name='SM_WP_Test_Beast_02_Bow'):
+        return dict(self.entry('two:bow', name), kind='staticMesh', sourceHash='same')
+
+    def weapon_obj(self, path, source_hash='same'):
+        return types.SimpleNamespace(owner='one:bow', source_hash=source_hash,
+            get_class=lambda: types.SimpleNamespace(get_name=lambda: 'StaticMesh'),
+            get_path_name=lambda: path + '.' + path.rsplit('/', 1)[-1])
+
+    def test_weapon_number_is_preserved_and_legacy_names_have_same_identity(self):
+        self.assertEqual(module.weapon_identity('SM_Test_Beast_02_WP_Bow'), ('sm','test_beast','bow'))
+        self.assertEqual(module.weapon_identity('SM_WP_Test_Beast_01_Bow'), ('sm','test_beast','bow'))
+        self.assertNotEqual(module.identity('SM_WP_Test_Beast_01_Bow'), module.identity('SM_WP_Test_Beast_02_Bow'))
+
+    def test_identical_weapon_can_link_existing_numbered_location_and_recheck(self):
+        path='/Game/Characters/Old/SM_WP_Test_Beast_01_Bow'
+        for path_only in (True, False):
+            for records in (None, {'two:bow': {'path': path}}):
+                entry=self.weapon_entry()
+                self.prepare([entry], {path:self.weapon_obj(path)}, records, path_only=path_only)
+                self.assertNotIn('associationError',entry)
+                self.assertEqual(entry['associationExistingPath'],path)
+                self.assertEqual(entry['associationReferenceKeys'],['one:bow'])
+                self.assertEqual(entry['associationMergePaths'],[])
+
+    def test_different_weapon_content_does_not_reuse_another_form(self):
+        path='/Game/Characters/Old/SM_WP_Test_Beast_01_Bow'
+        for records in (None, {'two:bow': {'path':path}}):
+            entry=self.weapon_entry()
+            self.prepare([entry],{path:self.weapon_obj(path,'different')},records)
+            self.assertNotIn('associationExistingPath',entry)
+            self.assertNotIn('associationReferenceKeys',entry)
+
+    def test_same_bytes_do_not_match_another_character_or_weapon(self):
+        for name in ('SM_WP_Other_01_Bow','SM_WP_Test_Beast_01_Sword'):
+            path='/Game/Characters/Old/'+name
+            entry=self.weapon_entry()
+            self.prepare([entry],{path:self.weapon_obj(path)})
+            self.assertNotIn('associationExistingPath',entry)
+
+    def test_equal_weapon_copies_remain_ambiguous(self):
+        paths=['/Game/A/SM_WP_Test_Beast_01_Bow','/Game/B/SM_WP_Test_Beast_03_Bow']
+        entry=self.weapon_entry()
+        self.prepare([entry],{path:self.weapon_obj(path) for path in paths})
+        self.assertIn('多个',entry['associationError'])
+
+    def test_case_variants_are_one_package_but_different_folders_remain_distinct(self):
+        canonical = '/Game/Characters/DiXinSoldier/T_Test_D'
+        obj = self.obj()
+        obj.get_path_name = lambda: canonical + '.T_Test_D'
+        api = types.SimpleNamespace(load=lambda path: obj if path.split('.', 1)[0].casefold() == canonical.casefold() else None,
+                                    object_path=lambda value: value.get_path_name())
+        self.assertEqual(module.resolved_packages([canonical, canonical.lower(), canonical + '.T_Test_D'], api), {canonical})
+        self.assertEqual(len(module.resolved_packages([canonical, '/Game/Other/T_Test_D'], api)), 2)
+
+    def test_planned_case_variant_does_not_block_association_or_merge_itself(self):
+        for path_only in (False, True):
+            entry = self.entry()
+            canonical = '/Game/Characters/Old/T_Current_D'
+            entry['targetPath'] = canonical.lower()
+            obj = self.obj()
+            obj.get_path_name = lambda: canonical + '.T_Current_D'
+            self.prepare([entry], {canonical: obj, canonical.lower(): obj}, path_only=path_only)
+            self.assertNotIn('associationError', entry)
+            self.assertEqual(entry['associationExistingPath'], canonical)
+            self.assertEqual(entry['associationMergePaths'], [])
 
     def test_old_name_and_directory_found_without_content_equality(self):
         entry = self.entry()
@@ -56,10 +128,37 @@ class AssociationSyncTests(unittest.TestCase):
         self.prepare([entry], {'/Game/A/T_Current_D': self.obj(), '/Game/B/T_Current_D': self.obj()})
         self.assertIn('多个', entry['validationError'])
 
+    def test_location_only_preserves_unowned_shared_aliases_without_merging(self):
+        entry=self.entry()
+        entry['associationReferenceKeys']=['one:D','two:D']
+        old='/Game/Old/T_A';other='/Game/Other/T_B'
+        self.prepare([entry],{old:self.obj(),other:self.obj()},
+                     {'one:D':{'path':old},'two:D':{'path':other}},path_only=True)
+        self.assertNotIn('associationError',entry)
+        self.assertEqual(set(entry['associationReferencePaths']),{old,other})
+        self.assertEqual(entry['associationMergePaths'],[])
+
     def test_registered_identity_wins_over_unrelated_same_name(self):
         entry = self.entry()
         self.prepare([entry], {'/Game/A/T_Current_D': self.obj('one:D'), '/Game/B/T_Current_D': self.obj()})
         self.assertEqual(entry['targetPath'], '/Game/A/T_Current_D')
+
+    def test_stale_registry_does_not_override_distinct_exact_object(self):
+        entry = self.entry()
+        wrong = '/Game/Old/T_Other_D'
+        correct = '/Game/Old/T_Current_D'
+        entry['associationReferenceKeys'] = ['one:D']
+        self.prepare([entry], {wrong: self.obj('another:D'), correct: self.obj()},
+                     {'one:D': {'path': wrong}}, path_only=True)
+        self.assertNotIn('associationError', entry)
+        self.assertEqual(entry['associationExistingPath'], correct)
+
+    def test_exact_texture_wins_over_stale_material_reference(self):
+        entries, objects = self.referenced_objects()
+        correct = '/Game/Old/T_Current_D'
+        objects[correct] = self.obj()
+        self.prepare(entries, objects, path_only=True)
+        self.assertEqual(entries[0]['associationExistingPath'], correct)
 
     def test_other_owner_not_overwritten(self):
         entry = self.entry()

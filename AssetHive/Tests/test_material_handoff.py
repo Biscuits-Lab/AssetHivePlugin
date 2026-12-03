@@ -23,6 +23,21 @@ class RigHandoffTests(unittest.TestCase):
         prepare(job, lambda key, target: sm if ':staticMesh:' in key else saved, path,
                 lambda *args: self.fail('V2 must not inspect geometry'))
 
+    def test_untextured_black_keeps_static_binding_and_generates_stable_black_instance(self):
+        sk, sm, job = self.fixture()
+        sk['materialHandoff']['untexturedBlack'] = True
+        self.run_plan(job, sm)
+        self.assertEqual(sk['externalMaterials']['MI_Body'], '/Game/Test/MI_Body.MI_Body')
+        material = next(e for e in job['suits'][0]['entries'] if e['key'] == sk['materials']['lambert17'])
+        self.assertEqual(material['config']['blockoutMaterial']['color'], [0, 0, 0])
+        self.assertEqual(material['config']['blockoutMaterial']['opacity'], 1)
+        self.assertTrue(material['config']['untexturedBlack'])
+        self.assertEqual(material['textures'], {})
+        fingerprint = material['fingerprint']
+        self.run_plan(job, sm)
+        again = next(e for e in job['suits'][0]['entries'] if e['key'] == sk['materials']['lambert17'])
+        self.assertEqual(again['fingerprint'], fingerprint)
+
     def test_changed_topology_count_and_order_reuse_same_named_material_only(self):
         sk, sm, job = self.fixture()
         before = copy.deepcopy(sm)

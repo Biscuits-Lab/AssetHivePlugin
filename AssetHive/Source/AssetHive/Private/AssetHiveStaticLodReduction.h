@@ -24,7 +24,7 @@ inline TArray<AssetHiveLodQuality::FPart> Describe(const FMeshDescription& Mesh,
     return AssetHiveLodQuality::Describe(Positions, Indices);
 }
 
-inline FMeshDescription Extract(const FMeshDescription& Source, const TSet<FPolygonID>& Keep)
+inline FMeshDescription Extract(const FMeshDescription& Source, const TSet<FPolygonID>& Keep, FElementIDRemappings* OutRemap = nullptr)
 {
     FMeshDescription Result(Source);
     TArray<FPolygonID> Remove;
@@ -32,7 +32,40 @@ inline FMeshDescription Extract(const FMeshDescription& Source, const TSet<FPoly
     Result.DeletePolygons(Remove);
     FElementIDRemappings Remap;
     Result.Compact(Remap);
+    if (OutRemap) *OutRemap = MoveTemp(Remap);
     return Result;
+}
+
+struct FPiecePolygons { int32 Index; TSet<FPolygonID> Polygons; };
+
+// Partition before extracting individual pieces: copying the entire character
+// for every chain link grows as faces * pieces. Each level now copies at most
+// twice the remaining geometry, while retaining all registered attributes.
+inline void VisitPieces(const FMeshDescription& Source, const TArray<FPiecePolygons>& Groups,
+    TFunctionRef<void(const FMeshDescription&, int32)> Visit, int64* CopiedPolygons = nullptr)
+{
+    if (Groups.IsEmpty()) return;
+    if (Groups.Num() == 1) {
+        if (CopiedPolygons) *CopiedPolygons += Source.Polygons().Num();
+        Visit(Extract(Source, Groups[0].Polygons), Groups[0].Index);
+        return;
+    }
+    const int32 Mid = Groups.Num() / 2;
+    for (int32 Side = 0; Side < 2; ++Side) {
+        const int32 Start = Side == 0 ? 0 : Mid, End = Side == 0 ? Mid : Groups.Num();
+        TSet<FPolygonID> Keep;
+        for (int32 I = Start; I < End; ++I) Keep.Append(Groups[I].Polygons);
+        FElementIDRemappings Remap;
+        if (CopiedPolygons) *CopiedPolygons += Source.Polygons().Num();
+        const FMeshDescription Half = Extract(Source, Keep, &Remap);
+        TArray<FPiecePolygons> Children;
+        for (int32 I = Start; I < End; ++I) {
+            FPiecePolygons Child; Child.Index = Groups[I].Index;
+            for (FPolygonID P : Groups[I].Polygons) Child.Polygons.Add(Remap.GetRemappedPolygonID(P));
+            Children.Add(MoveTemp(Child));
+        }
+        VisitPieces(Half, Children, Visit, CopiedPolygons);
+    }
 }
 
 // Reduce connected pieces independently. A chain link that cannot be safely
@@ -43,19 +76,29 @@ inline bool Reduce(const FMeshDescription& Source, float Ratio, FMeshDescription
     IMeshReduction* Reducer = Manager.GetStaticMeshReductionInterface();
     if (!Reducer) return false;
     TArray<FTriangleID> TriangleIds;
+    const double Started = FPlatformTime::Seconds();
     const auto Parts = Describe(Source, &TriangleIds);
     if (Parts.IsEmpty()) return false;
     FStaticMeshAttributes(Result).Register();
     FStaticMeshOperations::FAppendSettings Append;
     for (bool& MergeUV : Append.bMergeUVChannels) MergeUV = true;
     TSet<FPolygonID> Protected;
-    for (const auto& Part : Parts) {
+    TArray<FPiecePolygons> Groups;
+    for (int32 Index = 0; Index < Parts.Num(); ++Index) {
+        const auto& Part = Parts[Index];
         TSet<FPolygonID> Polygons;
         for (int32 Offset : Part.TriangleOffsets) Polygons.Add(Source.GetTrianglePolygon(TriangleIds[Offset]));
         // Small pieces are inexpensive and disproportionately important to the
         // silhouette. Keep their exact source attributes, including all UVs.
         if (Part.Faces <= 8) { Protected.Append(Polygons); continue; }
-        const FMeshDescription Piece = Extract(Source, Polygons);
+        Groups.Add({Index, MoveTemp(Polygons)});
+    }
+    if (!Protected.IsEmpty()) Groups.Add({INDEX_NONE, MoveTemp(Protected)});
+    UE_LOG(LogTemp, Display, TEXT("AssetHive LOD: %.2f, %d triangles, %d pieces; extraction/reduction started"), Ratio, Source.Triangles().Num(), Groups.Num());
+    int32 Completed = 0;
+    VisitPieces(Source, Groups, [&](const FMeshDescription& Piece, int32 Index) {
+        if (Index == INDEX_NONE) { FStaticMeshOperations::AppendMeshDescription(Piece, Result, Append); return; }
+        const auto& Part = Parts[Index];
         const auto Original = Describe(Piece);
         FOverlappingCorners Overlaps;
         FStaticMeshOperations::FindOverlappingCorners(Overlaps, Piece, 0.f);
@@ -81,9 +124,11 @@ inline bool Reduce(const FMeshDescription& Source, float Ratio, FMeshDescription
                 bAccepted = true; break;
             }
         }
-        if (!bAccepted) Protected.Append(Polygons);
-    }
-    if (!Protected.IsEmpty()) FStaticMeshOperations::AppendMeshDescription(Extract(Source, Protected), Result, Append);
-    return AssetHiveLodQuality::PreservesStructure(Parts, Describe(Result), AssetHiveLodQuality::BoundsTolerance(Ratio));
+        if (!bAccepted) FStaticMeshOperations::AppendMeshDescription(Piece, Result, Append);
+        if (++Completed % 32 == 0) UE_LOG(LogTemp, Display, TEXT("AssetHive LOD: %d/%d pieces, %.1fs"), Completed, Groups.Num(), FPlatformTime::Seconds() - Started);
+    });
+    const bool bValid = AssetHiveLodQuality::PreservesStructure(Parts, Describe(Result), AssetHiveLodQuality::BoundsTolerance(Ratio));
+    UE_LOG(LogTemp, Display, TEXT("AssetHive LOD: %.2f finished in %.1fs, %d triangles, structure %s"), Ratio, FPlatformTime::Seconds() - Started, Result.Triangles().Num(), bValid ? TEXT("ok") : TEXT("failed"));
+    return bValid;
 }
 }

@@ -53,6 +53,77 @@ class Asset:
 
 
 class SuitImportTests(unittest.TestCase):
+    def test_mesh_native_import_proof_includes_same_size_skin_weight_changes(self):
+        import hashlib, json, tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / 'rig.fbx'
+            path.write_bytes(b'geometry+weights1')
+            entry = {'kind': 'skeletalMesh', 'sourcePath': str(path), 'sourceHash': hashlib.sha256(path.read_bytes()).hexdigest()}
+            obj = Asset('', '/Game/SK.SK', {})
+            data = types.SimpleNamespace(get_tag_value=lambda key: json.dumps([{'FileMD5': hashlib.md5(b'geometry+weights1').hexdigest()}]))
+            with patch.object(module.EAL, 'find_asset_data', return_value=data, create=True):
+                self.assertTrue(module.imported_source_matches(obj, entry))
+                path.write_bytes(b'geometry+weights2')
+                entry['sourceHash'] = hashlib.sha256(path.read_bytes()).hexdigest()
+                self.assertFalse(module.imported_source_matches(obj, entry))
+
+    def test_texture_native_import_proof_rejects_unknown_stale_and_multisource(self):
+        import hashlib, json, tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / 'same.tga'
+            path.write_bytes(b'actual texture bytes')
+            entry = {'kind': 'texture', 'sourcePath': str(path), 'sourceHash': hashlib.sha256(path.read_bytes()).hexdigest()}
+            obj = Asset('', '/Game/T.T', {})
+            source = [{'FileMD5': hashlib.md5(path.read_bytes()).hexdigest()}]
+            data = types.SimpleNamespace(get_tag_value=lambda key: json.dumps(source))
+            module._texture_source_hashes.clear()
+            with patch.object(module.EAL, 'find_asset_data', return_value=data, create=True):
+                self.assertTrue(module.texture_source_matches(obj, entry))
+                with patch('builtins.open', side_effect=AssertionError('repeat check must reuse verified hash')):
+                    self.assertTrue(module.texture_source_matches(obj, entry))
+                source.append(dict(source[0]))
+                self.assertFalse(module.texture_source_matches(obj, entry))
+                source.pop()
+                source[0]['FileMD5'] = ''
+                self.assertFalse(module.texture_source_matches(obj, entry))
+                source[0]['FileMD5'] = hashlib.md5(b'actual texture bytes').hexdigest()
+                path.write_bytes(b'updated texture bytes')
+                self.assertFalse(module.texture_source_matches(obj, entry))
+                entry['sourceHash'] = hashlib.sha256(path.read_bytes()).hexdigest()
+                self.assertFalse(module.texture_source_matches(obj, entry))
+                source[0]['FileMD5'] = hashlib.md5(path.read_bytes()).hexdigest()
+                self.assertTrue(module.texture_source_matches(obj, entry))
+
+    def test_linked_texture_inspect_distinguishes_same_settings_and_settings_only(self):
+        self.entry.update(sourceHash='sha', config={}, channel='D')
+        self.records[self.entry['key']].update(linkOnly=True, pathOnly=True)
+        self.records[self.entry['key']].pop('fingerprint')
+        obj = Asset('', self.entry['targetPath'], {})
+        obj.get_editor_property = lambda name: True
+        with patch.object(module, 'texture_source_matches', return_value=True), patch.object(module, 'texture_properties', return_value={'virtual_texture_streaming': True}):
+            row = self.inspect({obj.path: obj})['entries'][0]
+            self.assertEqual(row['action'], 'unchanged', row)
+            obj.get_editor_property = lambda name: False
+            row = self.inspect({obj.path: obj})['entries'][0]
+            self.assertEqual(row['action'], 'updated', row)
+            self.assertEqual(row['message'], '图片内容相同，只调整设置：VT 开关')
+
+    def test_verified_texture_settings_update_does_not_reimport_source(self):
+        import hashlib
+        self.entry.update(sourcePath=str(script), sourceHash=hashlib.sha256(script.read_bytes()).hexdigest(), config={}, channel='D')
+        obj = Asset(self.entry['key'], self.entry['targetPath'], {'config': {'old': True}})
+        checked = {'entries': [{'key': self.entry['key'], 'assetId': 'owner', 'kind': 'texture', 'name': self.entry['name'],
+                               'targetPath': obj.path, 'path': obj.path, 'action': 'updated', 'status': 'ready'}], 'inspectToken': 'test'}
+        self.job['inspectToken'] = 'test'
+        with patch.object(module, 'inspect', return_value=checked), patch.object(module, 'read_registry', return_value=self.records), \
+             patch.object(module, 'load', return_value=obj), patch.object(module, 'save'), patch.object(module, 'write_registry'), \
+             patch.object(module, 'texture_source_matches', return_value=True), patch.object(module, 'apply_texture') as settings, \
+             patch.object(module, 'import_file') as importer:
+            result = module.apply_job(self.job)
+        self.assertEqual(result['entries'][0]['status'], 'success', result)
+        settings.assert_called_once_with(obj, self.entry)
+        importer.assert_not_called()
+
     def test_save_rechecks_packages_dirtied_by_a_later_save(self):
         a = Asset('a', '/Game/Test/A.A', {})
         b = Asset('b', '/Game/Test/B.B', {})
@@ -327,6 +398,56 @@ class SuitImportTests(unittest.TestCase):
         module.normalize_monster_weapon_names({'suits':[{'entries':[entry]}]})
         module.preserve_existing_character_layout(entry, {'associationCanonicalPath':canonical, 'associationExistingPath':existing})
         self.assertEqual(entry['targetPath'], existing)
+
+    def test_family_folder_remap_does_not_rename_associated_texture(self):
+        canonical='/Game/Characters/Monster/3_Elite/Giant/Mesh/Texture/T_Giant_01_head_01_D'
+        existing='/Game/Characters/Monster/3_Elite/GiantWarrior/Mesh/Texture/T_Giant_01_head_D'
+        entry={'kind':'texture','targetPath':canonical.replace('/Giant/', '/GiantWarrior/'),
+               'familyCanonicalPath':canonical,'config':{'family':'monster'}}
+        previous={'associationCanonicalPath':canonical,'associationExistingPath':existing}
+        module.preserve_existing_character_layout(entry,previous)
+        self.assertEqual(entry['targetPath'],existing)
+        renamed={**entry,'targetPath':canonical.replace('head_01','body'),
+                 'familyCanonicalPath':canonical.replace('head_01','body')}
+        module.preserve_existing_character_layout(renamed,previous)
+        self.assertNotEqual(renamed['targetPath'],existing)
+
+    def test_stale_association_cannot_move_resolved_object_onto_another_resource(self):
+        target = self.entry['targetPath']
+        wrong = target.replace('Head_D', 'Head_Other_D')
+        self.records[self.entry['key']].update(path=wrong, targetPath=wrong,
+            associationCanonicalPath=target, associationExistingPath=wrong)
+        existing = Asset('', target, {})
+        unrelated = Asset('another:texture:head:D', wrong, {})
+        report = self.inspect({target: existing, wrong: unrelated})
+        row = report['entries'][0]
+        self.assertEqual(row['path'], target)
+        self.assertEqual(row['targetPath'], target)
+        self.assertEqual(row['action'], 'adopt')
+        self.assertEqual(unrelated.tags[module.KEY], 'another:texture:head:D')
+
+    def test_foreign_stale_link_without_actual_object_is_new_not_deleted(self):
+        target = self.entry['targetPath']
+        wrong = target.replace('Head_D', 'Head_Other_D')
+        self.records[self.entry['key']].update(path=wrong, targetPath=wrong,
+            associationCanonicalPath=target, associationExistingPath=wrong)
+        report = self.inspect({wrong: Asset('another:texture:head:D', wrong, {})})
+        row = report['entries'][0]
+        self.assertEqual(row['status'], 'ready')
+        self.assertEqual(row['action'], 'added')
+        self.assertEqual(row['targetPath'], target)
+
+    def test_valid_association_still_preserves_actual_resolved_location(self):
+        target = self.entry['targetPath']
+        existing = target.replace('/Textures/', '/Historical/')
+        self.records[self.entry['key']].update(path=existing, targetPath=existing,
+            linkOnly=True, associationCanonicalPath=target, associationExistingPath=existing)
+        obj = Asset('', existing, {})
+        report = self.inspect({existing: obj})
+        row = report['entries'][0]
+        self.assertEqual(row['path'], existing)
+        self.assertEqual(row['targetPath'], existing)
+        self.assertNotIn(row['action'], ('renamed', 'updatedRenamed', 'adopt'))
 
     def test_monster_weapon_appearance_names_keep_number_and_wp(self):
         import copy

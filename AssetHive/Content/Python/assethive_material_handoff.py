@@ -19,12 +19,14 @@ def _source_material(entry, slot):
     label = re.sub(r'[^A-Za-z0-9_]', '_', re.sub(r'^(?:MI|M)_', '', slot, flags=re.I))[:48]
     name = 'MI_' + subject + '_' + label + '_' + suffix[:8]
     appearance = handoff.get('appearances', {}).get(slot) or {'color': [0.5, 0.5, 0.5], 'opacity': 1, 'emissive': [0, 0, 0], 'roughness': 1}
+    if handoff.get('untexturedBlack'):
+        appearance = {'color': [0, 0, 0], 'opacity': 1, 'emissive': [0, 0, 0], 'roughness': 1}
     material = {'key': key, 'kind': 'material', 'name': name, 'partSlot': entry.get('partSlot', ''),
                 'targetPath': handoff['sourceMaterialRoot'] + '/' + name, 'textures': {},
                 'sourceHash': hashlib.sha256(json.dumps(appearance, sort_keys=True).encode()).hexdigest(),
                 'config': {'version': entry['config'].get('version'), 'family': entry['config'].get('family'),
                            'parentPath': '/Game/MaterialLibrary/Character/Common/M_AssetHive_SK_Source' + ('_Transparent' if appearance.get('opacity', 1) < 1 else ''),
-                           'blockoutMaterial': appearance, 'blockoutInstanceVersion': 1, 'sourceSlotOwner': key}}
+                           'blockoutMaterial': appearance, 'blockoutInstanceVersion': 1, 'sourceSlotOwner': key, 'untexturedBlack': bool(handoff.get('untexturedBlack'))}}
     material['fingerprint'] = hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
     return material
 

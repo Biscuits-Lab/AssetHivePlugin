@@ -8,6 +8,9 @@ import unreal
 def identity(value):
     name = str(value or '').replace('\\', '/').rsplit('/', 1)[-1]
     name = name.split('.', 1)[0]
+    # A historical importer repeated the structured outfit prefix. Collapse only
+    # that exact adjacent repetition, never arbitrary words or variant numbers.
+    name = re.sub(r'([MF]\d{2}_[A-Za-z]+\d{3}_)\1+', r'\1', name, flags=re.I)
     return re.sub(r'(?:(?:_lod0)|(?:_blockout))+$', '', name, flags=re.I).casefold()
 
 
@@ -15,6 +18,41 @@ def unique_candidates(names, candidates):
     """Only exact known names are evidence; never fuzzy-match a different character."""
     expected = {identity(name) for name in names if name}
     return sorted({path for name, path in candidates if identity(name) in expected})
+
+
+def weapon_identity(name):
+    """Weapon owner + short name; the form may differ only with content proof."""
+    value = identity(name)
+    modern = re.fullmatch(r'(sm|sk)_wp_(.+?)_(\d{2})_(.+)', value)
+    legacy = re.fullmatch(r'(sm|sk)_(.+?)(?:_(\d{2}))?_wp_(.+)', value)
+    match = modern or legacy
+    return (match[1], match[2], match[4]) if match else None
+
+
+def same_source_weapon(entry, obj, api):
+    # An existing SM can be used by more than one numbered character. Never
+    # strip all numbers in the generic matcher or infer skeletal compatibility.
+    if entry['kind'] != 'staticMesh' or not obj:
+        return False
+    expected = weapon_identity(entry['name'])
+    actual = weapon_identity(api.object_path(obj))
+    return bool(expected and expected == actual and api.imported_source_matches(obj, entry, api.receipt(obj)))
+
+
+def resolved_packages(paths, api):
+    """UE package names are case-insensitive. Keep the loaded object's spelling.
+
+    Registry, receipts and proposed destinations can name the same package with
+    different casing or object suffixes. These are not separate candidates.
+    """
+    result = {}
+    for path in sorted(paths):
+        package = str(path).split('.', 1)[0]
+        obj = api.load(path)
+        if obj and hasattr(obj, 'get_path_name'):
+            package = api.object_path(obj).split('.', 1)[0]
+        result.setdefault(package.casefold(), package)
+    return set(result.values())
 
 
 def slot_identity(value):
@@ -66,6 +104,49 @@ def referenced_candidates(entry, entries, api):
     return sorted(paths)
 
 
+def material_slot_reference(entry, obj, entries, api):
+    """Prove the exact slot on this asset's mesh, not a similar material name."""
+    if entry.get('kind') != 'material' or not obj:
+        return False
+    records = api.read_registry()
+    for parent in entries:
+        if parent.get('kind') not in ('staticMesh', 'skeletalMesh'):
+            continue
+        slots = {slot_identity(slot) for slot, key in parent.get('materials', {}).items() if key == entry['key']}
+        if not slots:
+            continue
+        known = records.get(parent['key'], {})
+        mesh = api.load(parent.get('associationExistingPath') or known.get('path') or parent.get('targetPath'))
+        if not mesh or str(api.EAL.get_metadata_tag(mesh, api.KEY) or '') != parent['key']:
+            continue
+        actual = mesh.get_editor_property('static_materials' if parent['kind'] == 'staticMesh' else 'materials')
+        if any(slot_identity(slot.material_slot_name) in slots and slot.material_interface == obj for slot in actual):
+            return True
+    return False
+
+
+def blockout_slot_transition(entry, obj, entries, api):
+    if entry.get('kind') != 'material' or not obj:
+        return False
+    owner = str(api.EAL.get_metadata_tag(obj, api.KEY) or '')
+    saved = api.receipt(obj)
+    return bool(owner and owner.split(':', 1)[0] == entry['key'].split(':', 1)[0]
+                and ':blockout:' in owner and saved.get('config', {}).get('blockoutMaterial')
+                and material_slot_reference(entry, obj, entries, api))
+
+
+def reuse_slot_material(entry, obj, entries, api):
+    # A black fallback is only for an empty mapping. An explicit location link
+    # or this mesh's existing slot supplies a real material instead.
+    if (not entry.get('config', {}).get('untexturedBlack') or not obj
+            or obj.get_class().get_name() not in ('Material', 'MaterialInstanceConstant')
+            or api.receipt(obj).get('config', {}).get('blockoutMaterial')):
+        return False
+    known = api.read_registry().get(entry['key'], {})
+    explicitly_linked = known.get('linkOnly') and api.load(known.get('path')) == obj
+    return bool(explicitly_linked or material_slot_reference(entry, obj, entries, api))
+
+
 def prepare(job, api):
     if not job.get('associationSync') or job.get('_associationPrepared'):
         return
@@ -106,10 +187,21 @@ def prepare(job, api):
             for shared_key in shared_keys:
                 shared_paths.update(identities.get(shared_key, []))
                 shared_path = records.get(shared_key, {}).get('path')
-                if shared_path and in_scope(shared_path) and api.load(shared_path):
+                shared_obj = api.load(shared_path) if shared_path and in_scope(shared_path) else None
+                shared_owner = str(api.EAL.get_metadata_tag(shared_obj, api.KEY) or '') if shared_obj else ''
+                if shared_obj and (shared_key != entry['key'] or not shared_owner or shared_owner in shared_keys):
                     shared_paths.add(shared_path.split('.', 1)[0])
-            if known and in_scope(known) and api.load(known):
+            known_obj = api.load(known) if known and in_scope(known) else None
+            known_owner = str(api.EAL.get_metadata_tag(known_obj, api.KEY) or '') if known_obj else ''
+            if known_obj and same_source_weapon(entry, known_obj, api):
+                shared_keys.add(known_owner)
+                shared_keys.discard('')
+                entry['associationReferenceKeys'] = sorted(shared_keys)
+            # A stale registry path cannot override an object's current identity.
+            if known_obj and (not known_owner or known_owner in shared_keys | {entry['key']}):
                 authoritative.add(known.split('.', 1)[0])
+            authoritative = resolved_packages(authoritative, api)
+            shared_paths = resolved_packages(shared_paths, api)
             if len(authoritative) > 1 and not shared_keys:
                 raise RuntimeError('同一资产存在多个已关联对象，请联系 TA 核对重复记录')
             names = [entry['name'], os.path.basename(entry.get('sourcePath', '')), *entry.get('associationNames', [])]
@@ -118,7 +210,10 @@ def prepare(job, api):
             if len(shared_keys) > 1:
                 entry['associationReferencePaths'] = sorted(set(references) | shared_paths | authoritative
                     | set(records.get(entry['key'], {}).get('associationReferencePaths', [])))
-            if references and not authoritative:
+            # Exact names distinguish independent resources such as head/head_01.
+            # Follow old material references only when no named object exists;
+            # explicit shared membership is resolved separately below.
+            if references and not authoritative and (not matches or len(shared_keys) > 1):
                 matches = references
             # Include the exact planned destination, even when its name is historical.
             if not authoritative and in_scope(old_path) and api.load(old_path) and old_path not in matches:
@@ -126,6 +221,12 @@ def prepare(job, api):
             if shared_paths:
                 # Explicit shared membership is the proof, never equal names.
                 matches = sorted(authoritative or shared_paths)
+            matches = sorted(resolved_packages(matches, api))
+            if not matches and entry['kind'] == 'staticMesh' and weapon_identity(entry['name']):
+                # Search only this owner's same weapon, then prove FBX equality.
+                matches = [path for name, path in index.get('StaticMesh', [])
+                           if weapon_identity(name) == weapon_identity(entry['name'])
+                           and same_source_weapon(entry, api.load(path), api)]
             if len(matches) > 1 and references and len(shared_keys) > 1 and not authoritative:
                 # A registered shared resource can still have old per-owner MI
                 # copies. Keep its canonical name when uniquely present; do not
@@ -143,7 +244,13 @@ def prepare(job, api):
             if not obj or obj.get_class().get_name() != classes[entry['kind']]:
                 raise RuntimeError('找到的 UE 对象类型不匹配，未覆盖：' + target)
             owner = str(api.EAL.get_metadata_tag(obj, api.KEY))
-            if owner and owner != entry['key'] and owner not in shared_keys and not api.legacy_blockout_key_matches(entry, owner, api.receipt(obj)):
+            if owner and same_source_weapon(entry, obj, api):
+                shared_keys.add(owner)
+                entry['associationReferenceKeys'] = sorted(shared_keys)
+            if (owner and owner != entry['key'] and owner not in shared_keys
+                    and not blockout_slot_transition(entry, obj, entries, api)
+                    and not reuse_slot_material(entry, obj, entries, api)
+                    and not api.legacy_blockout_key_matches(entry, owner, api.receipt(obj))):
                 raise RuntimeError('该 UE 对象已属于另一个库资产，请 TA 核对归属：' + target)
             if (target.casefold() in used and used[target.casefold()] != entry['key']
                     and not (job.get('pathOnly') and entry['kind'] in ('material', 'texture'))):
@@ -173,7 +280,7 @@ def prepare(job, api):
                     else:
                         unresolved.append(original)
                 entry['unresolvedMaterials'] = unresolved
-            duplicates = sorted((shared_paths | authoritative) - {target})
+            duplicates = sorted((shared_paths | authoritative) - {target}) if not job.get('pathOnly') else []
             for path in duplicates:
                 duplicate = api.load(path)
                 if not duplicate or duplicate.get_class().get_name() != classes[entry['kind']] or str(api.EAL.get_metadata_tag(duplicate, api.KEY)) not in shared_keys | {entry['key']}:

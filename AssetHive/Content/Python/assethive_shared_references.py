@@ -35,6 +35,12 @@ def plan(entry, previous, records, api):
         saved = records.get(key, {})
         if saved.get('path'):
             sources.add(package(saved['path']))
+            # Each shared alias can have its own location-only association.
+            # That explicit association is evidence even if its UObject has no
+            # AssetHive metadata (linking deliberately does not save UObjects).
+            if saved.get('pathOnly') and saved.get('kind') == entry['kind']:
+                proven.add(saved['path'])
+            proven.update(saved.get('associationReferencePaths', []))
     if len(keys) > 1:
         for objects in api.owned_objects(list(keys)).values():
             sources.update(package(api.object_path(obj)) for obj in objects)
