@@ -468,10 +468,11 @@ def import_variant(variant, folder, material_paths, derived_dir, preserve_materi
     task.save = False
     unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
     objects = list(task.get_objects())
-    primary_import_mesh(objects, variant)
+    imported_primary = primary_import_mesh(objects, variant)
     for obj in objects:
         if not obj.get_path_name().startswith(staging + "/"):
             raise RuntimeError(f"USDA 返回了暂存目录以外的资产：{obj.get_path_name()}")
+    enable_foliage_voxels(objects, imported_primary)
     publish_geometry(objects, folder, variant)
     primary = unreal.load_asset(primary_path)
     if not isinstance(primary, unreal.SkeletalMesh):
@@ -489,6 +490,28 @@ def import_variant(variant, folder, material_paths, derived_dir, preserve_materi
                     slot.material_interface = previous[index].material_interface
             obj.set_editor_property("materials", incoming)
     return primary, objects
+
+
+def enable_foliage_voxels(objects, primary):
+    """主网格、基体和 Assembly 部件统一使用 Nanite Voxelize。
+
+    先更新部件，最后更新装配主网格；保留其余 Nanite 参数及装配数据。
+    仅在实际导入几何时调用，纹理/材质单独覆盖不修改已有网格。
+    """
+    import unreal
+    for obj in sorted(objects, key=lambda item: item == primary):
+        if not isinstance(obj, (unreal.SkeletalMesh, unreal.StaticMesh)):
+            continue
+        settings = obj.get_editor_property("nanite_settings")
+        voxelize = unreal.NaniteShapePreservation.VOXELIZE
+        if settings.get_editor_property("enabled") and settings.get_editor_property("shape_preservation") == voxelize:
+            continue
+        # UE 返回的结构体会引用所属网格；直接改字段会逐次触发重建。
+        # 先修改独立副本，再一次性写回，避免 Assembly 被重复构建。
+        settings = settings.copy()
+        settings.set_editor_property("enabled", True)
+        settings.set_editor_property("shape_preservation", voxelize)
+        obj.set_editor_property("nanite_settings", settings)
 
 
 def run_job(job):

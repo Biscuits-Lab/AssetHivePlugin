@@ -112,9 +112,44 @@ class NaniteFoliageLayoutTests(unittest.TestCase):
         def publish(*_):
             mesh.path = "/Game/Test/Test_01/SKM/SK_Env_Foliage_Test_01"
         with patch.dict("sys.modules", {"unreal": unreal}), patch.object(module, "prepare_stage", return_value="test.usda"), \
-                patch.object(module, "publish_geometry", side_effect=publish):
+                patch.object(module, "publish_geometry", side_effect=publish), \
+                patch.object(module, "enable_foliage_voxels") as voxels:
             module.import_variant({"name": "Test_01"}, "/Game/Test", {"Grass": "/Game/MI.Grass"}, "derived")
         options.set_editor_property.assert_any_call("merge_identical_material_slots", True)
+        voxels.assert_called_once_with([mesh], mesh)
+
+    def test_voxel_defaults_cover_assembly_and_parts_without_resetting_settings(self):
+        writes = []
+        class Settings:
+            def __init__(self):
+                self.values = {"enabled": False, "shape_preservation": "none", "nanite_assembly_data": object(), "keep_percent_triangles": 0.75}
+            def get_editor_property(self, key):return self.values[key]
+            def set_editor_property(self, key, value):self.values[key] = value
+            def copy(self):
+                clone = Settings()
+                clone.values = dict(self.values)
+                return clone
+        class Mesh:
+            def __init__(self, name):self.name, self.settings = name, Settings()
+            def get_editor_property(self, key):return self.settings
+            def set_editor_property(self, key, value):
+                assert self.settings.values["shape_preservation"] == "none", "Live settings must stay unchanged until writeback"
+                writes.append(self.name)
+                self.settings = value
+        class Static(Mesh):pass
+        primary, base, part = Mesh("main"), Mesh("base"), Static("part")
+        original_assembly = primary.settings.values["nanite_assembly_data"]
+        api = SimpleNamespace(SkeletalMesh=Mesh, StaticMesh=Static, NaniteShapePreservation=SimpleNamespace(VOXELIZE="voxelize"))
+        with patch.dict("sys.modules", {"unreal": api}):
+            module.enable_foliage_voxels([primary, object(), base, part], primary)
+            self.assertEqual(writes, ["base", "part", "main"])
+            for mesh in (primary, base, part):
+                self.assertTrue(mesh.settings.values["enabled"])
+                self.assertEqual(mesh.settings.values["shape_preservation"], "voxelize")
+                self.assertEqual(mesh.settings.values["keep_percent_triangles"], 0.75)
+            self.assertIs(primary.settings.values["nanite_assembly_data"], original_assembly)
+            module.enable_foliage_voxels([primary, base, part], primary)
+            self.assertEqual(writes, ["base", "part", "main"], "Repeated defaults must not rebuild unchanged meshes")
 
     def test_material_slot_merge_preserves_custom_splits(self):
         def slots(*names):
