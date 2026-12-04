@@ -23,6 +23,7 @@ public class AssetHive : ModuleRules
             "RenderCore",
             "RHI",
             "AssetTools",
+            "SourceControl",
             "AssetRegistry",
             "ContentBrowser",
             "PropertyEditor",

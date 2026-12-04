@@ -6,6 +6,9 @@
 #include "Animation/Skeleton.h"
 #include "Editor.h"
 #include "ContentBrowserModule.h"
+#include "ISourceControlModule.h"
+#include "ISourceControlProvider.h"
+#include "SourceControlOperations.h"
 #include "IContentBrowserSingleton.h"
 #include "AssetImportTask.h"
 #include "AssetToolsModule.h"
@@ -303,6 +306,23 @@ TSharedRef<FJsonObject> AssetHiveAnimationImport::Run(const TSharedRef<FJsonObje
         }
         Result->SetArrayField(TEXT("entries"), Entries);
         return Result;
+    }
+    if (GEditor && !IsRunningCommandlet() && ISourceControlModule::Get().IsEnabled())
+    {
+        TArray<FString> ExistingFiles;
+        for (const auto& Value : *Animations)
+        {
+            const FString Target = Value->AsObject()->GetStringField(TEXT("targetPath"));
+            FString Filename;
+            if (GamePath(Target) && FPackageName::DoesPackageExist(Target, &Filename))
+                ExistingFiles.Add(FPaths::ConvertRelativePathToFull(Filename));
+        }
+        if (!ExistingFiles.IsEmpty())
+        {
+            // AssetHive checks out these packages with the workspace's p4 client.
+            // Refresh the editor's cached state for the same files.
+            ISourceControlModule::Get().GetProvider().Execute(ISourceControlOperation::Create<FUpdateStatus>(), ExistingFiles, EConcurrency::Asynchronous);
+        }
     }
     bool bPreflightFailed = false;
     for (const auto& Value : *Animations)
