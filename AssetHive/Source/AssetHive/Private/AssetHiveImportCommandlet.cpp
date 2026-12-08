@@ -7858,6 +7858,13 @@ static FString ResolveSurfaceResolution(const TSharedPtr<FJsonObject>& Asset,
 	return Resolution == TEXT("1K") || Resolution == TEXT("4K") ? Resolution : TEXT("2K");
 }
 
+static bool IsSurface3DMaterial(const TSharedPtr<FJsonObject>& Asset) {
+	FString Type, Mode;
+	Asset->TryGetStringField(TEXT("assetType"), Type);
+	Asset->TryGetStringField(TEXT("surfaceExportMode"), Mode);
+	return Type == TEXT("surface") && Mode == TEXT("3d");
+}
+
 static FString WithSurfaceResolutionSuffix(FString Name, const FString& Resolution) {
 	for (const TCHAR* Suffix : {TEXT("_1K"), TEXT("_2K"), TEXT("_4K"), TEXT("_8K")}) {
 		if (Name.EndsWith(Suffix, ESearchCase::IgnoreCase)) {
@@ -8852,6 +8859,7 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
     }
     const bool bIsAtlas = AssetType == TEXT("atlas");
     const bool bIsSurface = AssetType == TEXT("surface");
+	const bool bSurface3DMaterial = IsSurface3DMaterial(AssetObject);
 	const FString SurfaceResolution = bIsSurface ? ResolveSurfaceResolution(AssetObject, Root) : FString();
     const bool bIsDecal = AssetType == TEXT("decal");
     const bool bIsHdri = AssetType == TEXT("hdri");
@@ -8880,6 +8888,7 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
       AssetId = TEXT("UnknownId");
     }
     FEnvironmentAssetProfile EnvironmentProfile;
+		if (bSurface3DMaterial) EnvironmentProfile = ResolveEnvironmentAssetProfile({});
     FPlantAssetProfile PlantProfile;
     bool bNaniteMasked = false;
     if (AssetType == TEXT("3dplant")) AssetObject->TryGetBoolField(TEXT("naniteMasked"), bNaniteMasked);
@@ -9174,6 +9183,7 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
             ? AssetDestinationPath / PlantFolderName
             : AssetDestinationPath / ZionCategoryFolder / PlantFolderName;
 	if (bIsSurface) {
+		if (bSurface3DMaterial) AssetFolder /= TEXT("3DAssets");
 		AssetFolder /= SurfaceResolution;
 	}
     // 产物子目录（2026-10-27 修订）：Surface / Decal 的材质实例与纹理默认都直接放在资产
@@ -9825,11 +9835,11 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
 
     // Resolve the parents this asset will use before creating any mesh or texture packages.
     TOptional<FString> MissingParent;
-    if (bIsSurface && !LoadObject<UMaterialInterface>(nullptr, *GetSurfaceParentPath(SurfaceResolution))) {
+		if (bIsSurface && !bSurface3DMaterial && !LoadObject<UMaterialInterface>(nullptr, *GetSurfaceParentPath(SurfaceResolution))) {
       MissingParent = GetSurfaceParentPath(SurfaceResolution);
     } else if (bIsDecal && !UAssetHiveSettings::GetDecalParentMaterial(DecalParentMode)) {
       MissingParent = UAssetHiveSettings::GetDecalParentMaterialPath(DecalParentMode);
-    } else if (bUsesObjectMaterial && !EnvironmentProfile.bMask && !bNamedZion3D && Dependencies.bCreateMissing) {
+		} else if ((bUsesObjectMaterial || bSurface3DMaterial) && !EnvironmentProfile.bMask && !bNamedZion3D && Dependencies.bCreateMissing) {
       TMap<int32, bool> MaskedByGroup;
       const TArray<TSharedPtr<FJsonValue>>* Files = nullptr;
       if (EnvironmentProfile.bBaseFamily && AssetObject->TryGetArrayField(TEXT("textureFiles"), Files)) {
@@ -10154,11 +10164,14 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
         // Surface 的 Height / Displacement（2026-10-27）：只作为独立纹理导入
         // （后缀 _Dis），不参与材质实例参数；其余槽位按 BCR / N / AO / M（可选）。
         const bool bAllowSurfaceSlots =
-            bIsSurface && (SlotName == TEXT("bcr") || SlotName == TEXT("normal") ||
+						bIsSurface && (bSurface3DMaterial
+							? (SlotName == TEXT("albedo") || SlotName == TEXT("normal") || SlotName == TEXT("orm") ||
+									SlotName == TEXT("opacity") || SlotName == TEXT("emissive"))
+							: (SlotName == TEXT("bcr") || SlotName == TEXT("normal") ||
                            SlotName == TEXT("ao") ||
                            SlotName == TEXT("metalness") ||
                            SlotName == TEXT("emissive") ||
-                           SlotName == TEXT("displacement"));
+														SlotName == TEXT("displacement")));
         if ((bIsSurface && !bAllowSurfaceSlots) ||
             (!bIsSurface &&
              ((bIsHdri && !bAllowHdriSlots) ||
@@ -10237,7 +10250,8 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
             Factory->CompressionSettings = TC_Normalmap;
             Factory->ColorSpaceMode = ETextureSourceColorSpace::Linear;
           } else if (bIsSurface &&
-                     (SlotName == TEXT("metalness") || SlotName == TEXT("ao"))) {
+											(SlotName == TEXT("metalness") || SlotName == TEXT("ao") ||
+											(bSurface3DMaterial && (SlotName == TEXT("orm") || SlotName == TEXT("opacity"))))) {
             Factory->CompressionSettings = TC_Masks;
             Factory->ColorSpaceMode = ETextureSourceColorSpace::Linear;
           } else if (bIsDecal && (SlotName == TEXT("opacity") || SlotName == TEXT("orm"))) {
@@ -10267,7 +10281,13 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
             // (VTData != nullptr) == VirtualTextureStreaming assertion.
             ForceTextureDataReady(Texture);
             Texture->PreEditChange(nullptr);
-            if (bUsesObjectMaterial) {
+						if (bSurface3DMaterial) {
+							Apply3DAssetTexturePreset(Texture, SlotName, EnvironmentProfile, true);
+							const int32 BranchLimit = SurfaceResolution == TEXT("1K") ? 1024 : SurfaceResolution == TEXT("4K") ? 4096 : 2048;
+							Texture->MaxTextureSize = FMath::Min(Texture->MaxTextureSize, BranchLimit);
+							// 3D Assets 父材质使用 VT 采样，1K 及更小源图也须匹配。
+							Texture->VirtualTextureStreaming = true;
+						} else if (bUsesObjectMaterial) {
               Apply3DAssetTexturePreset(Texture, SlotName, EnvironmentProfile,
                                         bUseVT);
             } else if (bIsSurface || bIsDecal) {
@@ -10547,6 +10567,13 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
             TextureBySlot.FindRef(TEXT("orm")),
             TextureBySlot.FindRef(TEXT("displacement")),
             DecalParentMode);
+			} else if (bSurface3DMaterial) {
+				MaterialInstance = CreateEnvironmentAssetMaterialInstance(
+						MaterialFolder, WithSurfaceResolutionSuffix(UAssetHiveSettings::GetSurfaceMaterialName(AssetStem, GroupId), SurfaceResolution),
+						EnvironmentProfile, TextureBySlot.FindRef(TEXT("albedo")),
+						TextureBySlot.FindRef(TEXT("normal")), TextureBySlot.FindRef(TEXT("orm")), nullptr,
+						TextureBySlot.FindRef(TEXT("opacity")), TextureBySlot.FindRef(TEXT("emissive")),
+						TextureBySlot.Contains(TEXT("opacity")), &Dependencies);
       } else if (bIsSurface) {
         MaterialInstance = CreateSurfaceMaterialInstance(
             MaterialFolder, AssetStem, GroupId,
@@ -11901,6 +11928,70 @@ bool FAssetHiveSurfaceResolutionTest::RunTest(const FString&) {
 		PreviousMI = MI;
 		PreviousTexture = Texture;
 		bPreviousVT = Resolution != TEXT("1K");
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetHiveSurface3DMaterialTest,
+		"AssetHive.Import.Surface3DMaterialBranch",
+		EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FAssetHiveSurface3DMaterialTest::RunTest(const FString&) {
+	FAssetHiveMeshStaging Fixture;
+	Fixture.Folder = TEXT("/Game/__AssetHiveSurface3D_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	TArray<FString> Sources;
+	ON_SCOPE_EXIT { for (const FString& Source : Sources) IFileManager::Get().Delete(*Source); };
+	TArray<FColor> Pixels;
+	Pixels.Init(FColor(64, 128, 192, 255), 64);
+	TArray64<uint8> Png;
+	FImageUtils::PNGCompressImageArray(8, 8, Pixels, Png);
+	auto Asset = MakeShared<FJsonObject>();
+	Asset->SetStringField(TEXT("name"), TEXT("Stone"));
+	Asset->SetStringField(TEXT("id"), TEXT("test"));
+	Asset->SetStringField(TEXT("assetType"), TEXT("surface"));
+	Asset->SetStringField(TEXT("surfaceExportMode"), TEXT("3d"));
+	Asset->SetStringField(TEXT("categoryFolder"), TEXT(""));
+	Asset->SetStringField(TEXT("assetFolderName"), TEXT("Stone"));
+	TArray<TSharedPtr<FJsonValue>> Files, Slots;
+	for (const FString SlotName : {FString(TEXT("Albedo")), FString(TEXT("Normal")), FString(TEXT("ORM"))}) {
+		const FString Source = FPaths::CreateTempFilename(*FPaths::ProjectSavedDir(), TEXT("Surface3D"), TEXT(".png"));
+		Sources.Add(Source);
+		if (!TestTrue(TEXT("Write source"), FFileHelper::SaveArrayToFile(Png, *Source))) return false;
+		auto Slot = MakeShared<FJsonObject>();
+		Slot->SetStringField(TEXT("file"), Source);
+		Slot->SetStringField(TEXT("slot"), SlotName);
+		Slot->SetStringField(TEXT("objectName"), TEXT("T_Test_") + SlotName);
+		Files.Add(MakeShared<FJsonValueString>(Source));
+		Slots.Add(MakeShared<FJsonValueObject>(Slot));
+	}
+	Asset->SetArrayField(TEXT("textureFiles"), Files);
+	Asset->SetArrayField(TEXT("textureSlots"), Slots);
+	auto Job = MakeShared<FJsonObject>();
+	Job->SetArrayField(TEXT("assets"), {MakeShared<FJsonValueObject>(Asset)});
+	auto* Importer = NewObject<UAssetHiveImportCommandlet>();
+	FGCObjectScopeGuard Guard(Importer);
+	UMaterialInstanceConstant* Previous = nullptr;
+	for (const FString Resolution : {FString(TEXT("1K")), FString(TEXT("2K")), FString(TEXT("4K"))}) {
+		Asset->SetStringField(TEXT("surfaceResolution"), Resolution);
+		TArray<FString> Folders;
+		if (!TestEqual(TEXT("Import texture-only 3D branch"), Importer->ImportJob(Job, Fixture.Folder, {}, &Folders), 0)
+				|| !TestEqual(TEXT("One branch"), Folders.Num(), 1)) return false;
+		TestTrue(TEXT("Separate representation folder"), Folders[0].EndsWith(TEXT("/3DAssets/") + Resolution));
+		const FString MIName = TEXT("MI_Env_Tile_Stone_test_") + Resolution;
+		auto* MI = LoadObject<UMaterialInstanceConstant>(nullptr, *(Folders[0] / MIName + TEXT(".") + MIName));
+		if (!TestNotNull(TEXT("3D instance"), MI)) return false;
+		TestEqual(TEXT("3D Assets parent"), MI->Parent.Get(), UAssetHiveSettings::GetAssetParentMaterial(TEXT("Dressing"), false));
+		const TArray<FString> Parameters = {UAssetHiveSettings::GetAssetAlbedoParameter(), UAssetHiveSettings::GetAssetNormalParameter(), UAssetHiveSettings::GetAssetORMTextureParameter()};
+		for (int32 Index = 0; Index < Slots.Num(); ++Index) {
+			UTexture* Bound = nullptr;
+			MI->GetTextureParameterValue(FMaterialParameterInfo(*Parameters[Index]), Bound);
+			if (!TestNotNull(TEXT("Texture actually bound"), Bound)) return false;
+			TestTrue(TEXT("VT matches parent even for small maps"), bool(Bound->VirtualTextureStreaming));
+			TestTrue(TEXT("Branch texture isolated"), Bound->GetPathName().StartsWith(Folders[0] + TEXT("/")));
+			TestEqual(TEXT("Data maps linear, diffuse sRGB"), bool(Bound->SRGB), Index == 0);
+			if (Index == 2) TestEqual(TEXT("ORM masks compression"), Bound->CompressionSettings.GetValue(), TC_Masks);
+		}
+		if (Previous) TestTrue(TEXT("Resolution instances independent"), Previous != MI);
+		Previous = MI;
 	}
 	return true;
 }
