@@ -7847,15 +7847,15 @@ CreateEnvironmentAssetMaterialInstance(
   AssetHiveThumbnailRefresh::Queue(MaterialInstance);
   return MaterialInstance;
 }
-// 分辨率由每个 Surface 自己携带；旧客户端只发 job 档位时仍归入 1K/2K 分支。
+// 分辨率由每个 Surface 自己携带，兼容旧客户端仅在 job 上提供档位。
 static FString ResolveSurfaceResolution(const TSharedPtr<FJsonObject>& Asset,
 	const TSharedPtr<FJsonObject>& Job) {
 	FString Resolution;
 	if (!Asset->TryGetStringField(TEXT("surfaceResolution"), Resolution)) {
 		Job->TryGetStringField(TEXT("resolution"), Resolution);
 	}
-	return Resolution.TrimStartAndEnd().Equals(TEXT("1K"), ESearchCase::IgnoreCase)
-		? TEXT("1K") : TEXT("2K");
+	Resolution = Resolution.TrimStartAndEnd().ToUpper();
+	return Resolution == TEXT("1K") || Resolution == TEXT("4K") ? Resolution : TEXT("2K");
 }
 
 static FString WithSurfaceResolutionSuffix(FString Name, const FString& Resolution) {
@@ -7870,8 +7870,8 @@ static FString WithSurfaceResolutionSuffix(FString Name, const FString& Resoluti
 
 static void ApplySurfaceResolution(UTexture* Texture, const FString& Resolution) {
 	// VT 与父材质采样类型必须一致，不跟随全局自动导入开关或源文件大小。
-	Texture->MaxTextureSize = Resolution == TEXT("1K") ? 1024 : 2048;
-	Texture->VirtualTextureStreaming = Resolution == TEXT("2K");
+	Texture->MaxTextureSize = Resolution == TEXT("1K") ? 1024 : Resolution == TEXT("4K") ? 4096 : 2048;
+	Texture->VirtualTextureStreaming = Resolution != TEXT("1K");
 	Texture->MipGenSettings = TMGS_FromTextureGroup;
 }
 
@@ -9825,8 +9825,8 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
 
     // Resolve the parents this asset will use before creating any mesh or texture packages.
     TOptional<FString> MissingParent;
-    if (bIsSurface && !UAssetHiveSettings::GetSurfaceParentMaterial()) {
-      MissingParent = UAssetHiveSettings::GetSurfaceParentMaterialPath();
+    if (bIsSurface && !LoadObject<UMaterialInterface>(nullptr, *GetSurfaceParentPath(SurfaceResolution))) {
+      MissingParent = GetSurfaceParentPath(SurfaceResolution);
     } else if (bIsDecal && !UAssetHiveSettings::GetDecalParentMaterial(DecalParentMode)) {
       MissingParent = UAssetHiveSettings::GetDecalParentMaterialPath(DecalParentMode);
     } else if (bUsesObjectMaterial && !EnvironmentProfile.bMask && !bNamedZion3D && Dependencies.bCreateMissing) {
@@ -11860,12 +11860,18 @@ bool FAssetHiveSurfaceResolutionTest::RunTest(const FString&) {
 	auto Job = MakeShared<FJsonObject>();
 	Job->SetStringField(TEXT("resolution"), TEXT("4k"));
 	Job->SetArrayField(TEXT("assets"), {MakeShared<FJsonValueObject>(Asset)});
-	TestEqual(TEXT("旧 4K 档位收敛为 2K"), ResolveSurfaceResolution(Asset, Job), FString(TEXT("2K")));
+	TestEqual(TEXT("兼容旧 job 的 4K 档位"), ResolveSurfaceResolution(Asset, Job), FString(TEXT("4K")));
+	Job->SetStringField(TEXT("resolution"), TEXT("8k"));
+	TestEqual(TEXT("未支持档位回退为 2K"), ResolveSurfaceResolution(Asset, Job), FString(TEXT("2K")));
+	TestEqual(TEXT("2K/4K 共用 VT 父材质"), GetSurfaceParentPath(TEXT("4K")), GetSurfaceParentPath(TEXT("2K")));
+	TestEqual(TEXT("VT 默认父材质"), UAssetHiveSettings::GetDefaultSurfaceParentMaterialPath(),
+		FString(TEXT("/Game/MaterialLibrary/Environment/MI_Tiling/MI_Env_Tiling_VT_Simple.MI_Env_Tiling_VT_Simple")));
 	auto* Importer = NewObject<UAssetHiveImportCommandlet>();
 	FGCObjectScopeGuard Guard(Importer);
 	UMaterialInstanceConstant* PreviousMI = nullptr;
 	UTexture* PreviousTexture = nullptr;
-	for (const FString Resolution : {FString(TEXT("2K")), FString(TEXT("1K")), FString(TEXT("2K"))}) {
+	bool bPreviousVT = false;
+	for (const FString Resolution : {FString(TEXT("4K")), FString(TEXT("1K")), FString(TEXT("2K")), FString(TEXT("4K"))}) {
 		Asset->SetStringField(TEXT("surfaceResolution"), Resolution);
 		const FString TextureName = TEXT("T_Env_Tile_Stone_test_BCR_") + Resolution;
 		Slot->SetStringField(TEXT("objectName"), TextureName);
@@ -11879,8 +11885,8 @@ bool FAssetHiveSurfaceResolutionTest::RunTest(const FString&) {
 		auto* Texture = LoadObject<UTexture2D>(nullptr, *(Folders[0] / TEXT("Tex") / TextureName + TEXT(".") + TextureName));
 		if (!TestNotNull(TEXT("分支材质存在"), MI) || !TestNotNull(TEXT("分支纹理存在"), Texture)) return false;
 		TestEqual(TEXT("父材质按分辨率选择"), MI->Parent->GetPathName(), GetSurfaceParentPath(Resolution));
-		TestEqual(TEXT("1K 全部非 VT，2K 开启 VT"), bool(Texture->VirtualTextureStreaming), Resolution == TEXT("2K"));
-		TestEqual(TEXT("纹理最大尺寸按分支设置"), Texture->MaxTextureSize, Resolution == TEXT("1K") ? 1024 : 2048);
+		TestEqual(TEXT("1K 非 VT，2K/4K 开启 VT"), bool(Texture->VirtualTextureStreaming), Resolution != TEXT("1K"));
+		TestEqual(TEXT("纹理最大尺寸按分支设置"), Texture->MaxTextureSize, Resolution == TEXT("1K") ? 1024 : Resolution == TEXT("4K") ? 4096 : 2048);
 		UTexture* Bound = nullptr;
 		MI->GetTextureParameterValue(FMaterialParameterInfo(Resolution == TEXT("1K") ? TEXT("BCR") : TEXT("BCR_VT")), Bound);
 		TestEqual(TEXT("纹理绑定到实际父材质参数"), Bound, static_cast<UTexture*>(Texture));
@@ -11890,10 +11896,11 @@ bool FAssetHiveSurfaceResolutionTest::RunTest(const FString&) {
 		if (PreviousMI) {
 			TestTrue(TEXT("相邻分支实例独立"), MI != PreviousMI);
 			TestTrue(TEXT("相邻分支纹理独立"), Texture != PreviousTexture);
-			TestEqual(TEXT("重导不改变另一分支 VT"), bool(PreviousTexture->VirtualTextureStreaming), Resolution == TEXT("1K"));
+			TestEqual(TEXT("重导不改变另一分支 VT"), bool(PreviousTexture->VirtualTextureStreaming), bPreviousVT);
 		}
 		PreviousMI = MI;
 		PreviousTexture = Texture;
+		bPreviousVT = Resolution != TEXT("1K");
 	}
 	return true;
 }

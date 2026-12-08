@@ -112,6 +112,7 @@ void FAssetHiveModule::OnTCPMessageReceived(const FString& Message)
                                                  MakeShared<FJsonValueString>(TEXT("selectiveOverwrite")),
                                                  MakeShared<FJsonValueString>(TEXT("maskMaterials")),
 												 MakeShared<FJsonValueString>(TEXT("surfaceResolutionBranches")),
+												 MakeShared<FJsonValueString>(TEXT("surface4kResolution")),
                                                  MakeShared<FJsonValueString>(TEXT("naniteFoliage")),
                                                  MakeShared<FJsonValueString>(TEXT("characterSuitV1")),
                                                  MakeShared<FJsonValueString>(TEXT("characterLodsV2")),
