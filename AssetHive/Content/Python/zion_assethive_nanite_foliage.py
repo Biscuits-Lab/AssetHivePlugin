@@ -267,6 +267,103 @@ def rebuild_physics_asset(mesh, objects, folder, variant):
     return updated_objects + [rebuilt]
 
 
+def collision_proxy_path(folder, variant):
+    base, _, _ = variant_paths(folder, variant)
+    return f"{folder}/{safe_name(variant['name'])}/CollisionProxy/SM_{base}_CollisionProxy"
+
+
+def uses_collision_proxy(asset, variant):
+    return asset.get("exportCollisionProxy", True) is not False and bool(variant.get("collisionProxyFile"))
+
+
+def validate_collision_proxy(variant):
+    file = Path(variant["collisionProxyFile"])
+    expected = "UCX_" + variant["name"] + ".fbx"
+    if file.name.casefold() != expected.casefold() or not file.is_file():
+        raise ValueError(f"碰撞替代模型需要唯一对应 {expected}：{file}")
+    return file
+
+
+def import_collision_proxy(variant, folder):
+    """以独立静态网格导入作者碰撞替代面，成功保存后才能解除主网格 PhysicsAsset。"""
+    import unreal
+    source = validate_collision_proxy(variant)
+    target = collision_proxy_path(folder, variant)
+    existing = unreal.load_asset(target)
+    if existing and not isinstance(existing, unreal.StaticMesh):
+        raise RuntimeError(f"碰撞替代目标类型不一致：{target}")
+    options = unreal.FbxImportUI()
+    for key, value in dict(import_mesh=True, import_as_skeletal=False, import_animations=False,
+                           import_materials=False, import_textures=False, automated_import_should_detect_type=False,
+                           mesh_type_to_import=unreal.FBXImportType.FBXIT_STATIC_MESH).items():
+        options.set_editor_property(key, value)
+    data = options.get_editor_property("static_mesh_import_data")
+    for key, value in dict(combine_meshes=True, auto_generate_collision=False, build_nanite=False, remove_degenerates=False,
+                           generate_lightmap_u_vs=False, import_mesh_lo_ds=False).items():
+        data.set_editor_property(key, value)
+    task = unreal.AssetImportTask()
+    task.filename = str(source)
+    # Native FBX replacement keeps the target UObject/references. Avoid a rename
+    # round trip: AssetTools rename forces editor GC while Python wrappers are live.
+    task.destination_path = target.rsplit("/", 1)[0]
+    task.destination_name = target.rsplit("/", 1)[1]
+    task.options = options
+    task.factory = unreal.FbxFactory()
+    task.automated = True
+    task.replace_existing = True
+    task.replace_existing_settings = True
+    task.save = False
+    previous_import_data = existing.get_editor_property("asset_import_data") if existing else None
+    if existing:
+        # Fbx reimport replaces the task's static-mesh options with the asset's
+        # stored import data. Install the explicit proxy options on the asset too.
+        proxy_import_data = unreal.FbxStaticMeshImportData(outer=existing)
+        for key in ("combine_meshes", "auto_generate_collision", "build_nanite", "remove_degenerates",
+                    "generate_lightmap_u_vs", "import_mesh_lo_ds"):
+            proxy_import_data.set_editor_property(key, data.get_editor_property(key))
+        proxy_import_data.scripted_add_filename(str(source), 0, "")
+        existing.set_editor_property("asset_import_data", proxy_import_data)
+    # UE can route even an explicit FbxFactory task through Interchange, which
+    # ignores these FbxImportUI settings (including small-face preservation).
+    # Scope the native FBX route to this synchronous task and restore it on failure.
+    flag = "Interchange.FeatureFlags.Import.FBX"
+    previous_route = unreal.SystemLibrary.get_console_variable_int_value(flag)
+    try:
+        unreal.SystemLibrary.execute_console_command(None, flag + " 0")
+        unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
+    except Exception:
+        if existing:
+            existing.set_editor_property("asset_import_data", previous_import_data)
+        raise
+    finally:
+        unreal.SystemLibrary.execute_console_command(None, flag + " " + str(previous_route))
+    objects = list(task.get_objects())
+    if len(objects) != 1 or not isinstance(objects[0], unreal.StaticMesh):
+        raise RuntimeError(f"碰撞替代 FBX 必须生成一个静态网格：{source}")
+    proxy = objects[0]
+    if proxy.get_path_name().split(".", 1)[0] != target:
+        raise RuntimeError(f"碰撞替代导入目标不一致：{proxy.get_path_name()}")
+    if proxy.get_num_triangles(0) <= 0:
+        raise RuntimeError(f"碰撞替代网格没有有效三角形：{source}")
+    body = proxy.get_editor_property("body_setup")
+    if not body:
+        raise RuntimeError(f"碰撞替代网格没有 BodySetup：{source}")
+    body.set_editor_property("collision_trace_flag", unreal.CollisionTraceFlag.CTF_USE_COMPLEX_AS_SIMPLE)
+    save_asset(proxy)
+    return proxy
+
+
+def apply_collision_proxy(mesh, variant, folder):
+    """只改变主网格默认物理绑定；Assembly 部件、已有物理资产对象保持原样。"""
+    import unreal
+    proxy = import_collision_proxy(variant, folder)
+    if mesh.get_editor_property("physics_asset") is not None:
+        mesh.set_editor_property("physics_asset", None)
+    if mesh.get_editor_property("physics_asset") is not None:
+        raise RuntimeError(f"无法清空主网格默认物理资产：{mesh.get_path_name()}")
+    return proxy
+
+
 def save_asset(asset):
     import unreal
     if not unreal.EditorAssetLibrary.save_loaded_asset(asset, only_if_is_dirty=False):
@@ -531,6 +628,8 @@ def run_job(job):
         for file in (v["file"], v["windFile"]):
             if not Path(file).is_file():
                 raise ValueError(f"源文件不存在：{file}")
+        if uses_collision_proxy(asset, v):
+            validate_collision_proxy(v)
     migrate_legacy_names(asset, folder)
     missing = [v for v in manifest["variants"] if not unreal.EditorAssetLibrary.does_asset_exist(variant_paths(folder, v)[2])]
     force_groups = {m["key"] for v in missing for m in v["materials"]}
@@ -545,7 +644,10 @@ def run_job(job):
         error = unreal.ZionAssetHiveFoliageLibrary.apply_wind_data(mesh, variant["windFile"], variant["assembly"])
         if error:
             raise RuntimeError(error)
-        objects = rebuild_physics_asset(mesh, objects, folder, variant)
+        if uses_collision_proxy(asset, variant):
+            objects.append(apply_collision_proxy(mesh, variant, folder))
+        else:
+            objects = rebuild_physics_asset(mesh, objects, folder, variant)
         for obj in objects:
             save_asset(obj)
         imported.append(mesh.get_path_name())

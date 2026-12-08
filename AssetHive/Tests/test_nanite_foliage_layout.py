@@ -12,6 +12,92 @@ spec.loader.exec_module(module)
 
 
 class NaniteFoliageLayoutTests(unittest.TestCase):
+    def test_failed_native_proxy_import_restores_route_and_existing_import_data(self):
+        class Properties:
+            def __init__(self, **_kwargs): self.values = {}
+            def set_editor_property(self, key, value): self.values[key] = value
+            def get_editor_property(self, key): return self.values[key]
+            def scripted_add_filename(self, *_): pass
+        class ImportUI(Properties):
+            def __init__(self):
+                super().__init__(); self.values['static_mesh_import_data'] = Properties()
+        class StaticMesh(Properties): pass
+        existing = StaticMesh(); old_data = object(); existing.values['asset_import_data'] = old_data
+        system, asset_tools = Mock(), Mock(); system.get_console_variable_int_value.return_value = 1
+        asset_tools.import_asset_tasks.side_effect = RuntimeError('import failure')
+        unreal = SimpleNamespace(StaticMesh=StaticMesh, load_asset=lambda _: existing, FbxImportUI=ImportUI,
+            FbxStaticMeshImportData=Properties, AssetImportTask=Properties, FbxFactory=Properties,
+            FBXImportType=SimpleNamespace(FBXIT_STATIC_MESH=0), SystemLibrary=system,
+            AssetToolsHelpers=SimpleNamespace(get_asset_tools=lambda: asset_tools))
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'UCX_Tree_01.fbx'; source.write_text('fixture')
+            with patch.dict('sys.modules', {'unreal': unreal}), self.assertRaisesRegex(RuntimeError, 'import failure'):
+                module.import_collision_proxy({'name': 'Tree_01', 'collisionProxyFile': str(source)}, '/Game/Test')
+        self.assertIs(existing.get_editor_property('asset_import_data'), old_data)
+        self.assertEqual([c.args for c in system.execute_console_command.call_args_list],
+                         [(None, 'Interchange.FeatureFlags.Import.FBX 0'), (None, 'Interchange.FeatureFlags.Import.FBX 1')])
+        task = asset_tools.import_asset_tasks.call_args.args[0][0]
+        self.assertEqual(task.destination_path, '/Game/Test/Tree_01/CollisionProxy')
+        self.assertFalse(task.options.get_editor_property('static_mesh_import_data').get_editor_property('remove_degenerates'))
+
+    def test_proxy_follows_mesh_overwrite_and_first_import(self):
+        mesh, material, proxy = Mock(), Mock(), Mock()
+        material.get_path_name.return_value = '/Game/Test/MI/Leaf'
+        mesh.get_path_name.return_value = '/Game/Test/Tree_01/SKM/SK_Env_Foliage_Tree_01'
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'Tree_01.usda'; source.write_text('fixture')
+            collision = Path(directory) / 'UCX_Tree_01.fbx'; collision.write_text('fixture')
+            variant = {'name': 'Tree_01', 'file': str(source), 'windFile': str(source), 'collisionProxyFile': str(collision),
+                       'assembly': True, 'materials': [{'name': 'Leaf', 'key': 'g'}]}
+            asset = {'name': 'Tree', 'naniteFoliage': {'version': 1, 'variants': [variant], 'groups': [{'key': 'g'}]}}
+            for exists, policy, enabled in [(True, ['mesh'], True), (True, ['texture'], True),
+                                             (False, [], True), (True, ['mesh'], False)]:
+                unreal = SimpleNamespace(EditorAssetLibrary=SimpleNamespace(does_asset_exist=lambda _: exists),
+                    Paths=SimpleNamespace(project_saved_dir=lambda: directory), UsdStageAssetImportFactory=object,
+                    ZionAssetHiveFoliageLibrary=SimpleNamespace(apply_wind_data=lambda *_: ''))
+                asset.update(meshOverwritePolicy=policy, exportCollisionProxy=enabled)
+                with self.subTest(exists=exists, policy=policy, enabled=enabled), patch.dict('sys.modules', {'unreal': unreal}), \
+                    patch.object(module, 'migrate_legacy_names'), patch.object(module, 'cleanup_staging'), \
+                    patch.object(module, 'prepare_materials', return_value=({'g': material}, [])), \
+                    patch.object(module, 'import_variant', side_effect=lambda *_args, **_kw: (mesh, [mesh])) as imp, \
+                    patch.object(module, 'apply_collision_proxy', return_value=proxy) as apply, \
+                    patch.object(module, 'rebuild_physics_asset', return_value=[mesh]) as rebuild, patch.object(module, 'save_asset'):
+                    module.run_job({'asset': asset, 'folder': '/Game/Test'})
+                    importing = not exists or 'mesh' in policy
+                    self.assertEqual(imp.call_count, int(importing))
+                    self.assertEqual(apply.call_count, int(importing and enabled))
+                    self.assertEqual(rebuild.call_count, int(importing and not enabled))
+
+    def test_proxy_clears_only_primary_physics_after_successful_import(self):
+        class Mesh:
+            def __init__(self, physics): self.physics = physics
+            def get_editor_property(self, key): self.assert_key(key); return self.physics
+            def set_editor_property(self, key, value): self.assert_key(key); self.physics = value
+            def assert_key(self, key): assert key == 'physics_asset'
+        old, part_physics = object(), object()
+        mesh, part = Mesh(old), Mesh(part_physics)
+        variant = {'name': 'Tree_01', 'objectStem': 'thirdparty_01', 'collisionProxyFile': 'UCX_Tree_01.fbx'}
+        self.assertEqual(module.collision_proxy_path('/Game/NF', variant), '/Game/NF/Tree_01/CollisionProxy/SM_Env_Foliage_thirdparty_01_CollisionProxy')
+        self.assertTrue(module.uses_collision_proxy({}, variant))
+        self.assertFalse(module.uses_collision_proxy({'exportCollisionProxy': False}, variant))
+        self.assertFalse(module.uses_collision_proxy({}, {'name': 'Tree_02'}))
+        with patch.dict('sys.modules', {'unreal': SimpleNamespace()}), patch.object(module, 'import_collision_proxy', side_effect=RuntimeError('Import failed')):
+            with self.assertRaisesRegex(RuntimeError, 'Import failed'): module.apply_collision_proxy(mesh, variant, '/Game/NF')
+        self.assertIs(mesh.physics, old)
+        proxy = object()
+        with patch.dict('sys.modules', {'unreal': SimpleNamespace()}), patch.object(module, 'import_collision_proxy', return_value=proxy):
+            self.assertIs(module.apply_collision_proxy(mesh, variant, '/Game/NF'), proxy)
+        self.assertIsNone(mesh.physics)
+        self.assertIs(part.physics, part_physics)
+
+    def test_proxy_sources_require_exact_variant_and_existing_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / 'UCX_Tree_01.fbx'; file.write_bytes(b'FBX')
+            self.assertEqual(module.validate_collision_proxy({'name': 'Tree_01', 'collisionProxyFile': str(file)}), file)
+            with self.assertRaises(ValueError): module.validate_collision_proxy({'name': 'Tree_02', 'collisionProxyFile': str(file)})
+            file.unlink()
+            with self.assertRaises(ValueError): module.validate_collision_proxy({'name': 'Tree_01', 'collisionProxyFile': str(file)})
+
     def test_publish_uses_assembly_part_indices_instead_of_usd_generated_names(self):
         class Mesh:
             def __init__(self,name):self.name=name
