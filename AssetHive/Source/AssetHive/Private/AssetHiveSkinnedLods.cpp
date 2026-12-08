@@ -125,7 +125,7 @@ FString UAssetHiveModelCatalogLibrary::CompleteSkinnedLodsFromStatic(USkeletalMe
         Source.EnableVertexNormals(FVector3f::ZeroVector);
         for (int32 Vertex : Source.VertexIndicesItr()) {
             FVector3f Normal = FVector3f::ZeroVector;
-            for (FVertexInstanceID Instance : Rig->GetVertexVertexInstances(Converter.VertIDMap[Vertex])) Normal += RigNormals[Instance];
+			for (FVertexInstanceID Instance : Rig->GetVertexVertexInstanceIDs(Converter.VertIDMap[Vertex])) Normal += RigNormals[Instance];
             Source.SetVertexNormal(Vertex, Normal.GetSafeNormal());
         }
         FBox3d Bounds(ForceInit);
@@ -211,7 +211,7 @@ FString UAssetHiveModelCatalogLibrary::CompleteSkinnedLodsFromStatic(USkeletalMe
                     return Fail(TEXT("SK LOD0 skin weights cannot be transferred"));
                 for (FVertexID V : Target.Vertices().GetElementIDs()) {
                     FVector3d Normal = FVector3d::ZeroVector;
-                    for (FVertexInstanceID Instance : Target.GetVertexVertexInstances(V)) Normal += FVector3d(Normals[Instance]);
+					for (FVertexInstanceID Instance : Target.GetVertexVertexInstanceIDs(V)) Normal += FVector3d(Normals[Instance]);
                     Normal.Normalize();
                     UE::AnimationCore::FBoneWeights Value;
                     if (!Transfer.TransferWeightsToPoint(Value, FVector3d(Positions[V]), nullptr, FVector3f(Normal)) || Value.Num() == 0) {
@@ -240,7 +240,7 @@ FString UAssetHiveModelCatalogLibrary::CompleteSkinnedLodsFromStatic(USkeletalMe
                 for (int32 Level : Pending) {
                     if (!Cloth->LodMap.IsValidIndex(Level) || Cloth->LodMap[Level] == INDEX_NONE) continue;
                     PreviousClothLods.FindOrAdd(Cloth->GetAssetGuid()).Add(Level, Cloth->LodMap[Level]);
-                    Cloth->UnbindFromSkeletalMesh(Target, Level);
+					Cloth->UnbindFromSkeletalMesh(Target, Level, INDEX_NONE);
                 }
             }
             while (Target->GetLODNum() < 6) Target->AddLODInfo();
