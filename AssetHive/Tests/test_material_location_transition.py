@@ -24,10 +24,12 @@ class MaterialLocationTests(unittest.TestCase):
         self.api = types.SimpleNamespace(EAL=module.EAL, KEY=module.KEY, receipt=module.receipt,
                                         read_registry=lambda: self.records, load=self.objects.get)
 
-    def test_blockout_transition_requires_same_asset_and_exact_slot(self):
+    def test_blockout_reuse_requires_same_stage_asset_and_exact_slot(self):
         self.material.tags[module.KEY] = 'owner:staticMesh:main:blockout:hash:mi'
         self.api.receipt = lambda obj: {'config': {'blockoutMaterial': {'color': [1, 1, 1]}}}
         entries = [self.entry, self.mesh_entry]
+        self.assertFalse(rules.blockout_slot_transition(self.entry, self.material, entries, self.api))
+        self.entry['config']['blockoutMaterial'] = {'color':[1,1,1]}
         self.assertTrue(rules.blockout_slot_transition(self.entry, self.material, entries, self.api))
         self.slot.material_slot_name = 'Different'
         self.assertFalse(rules.blockout_slot_transition(self.entry, self.material, entries, self.api))

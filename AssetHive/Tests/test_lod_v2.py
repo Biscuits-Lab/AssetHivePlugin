@@ -10,6 +10,29 @@ from test_suit_import import module
 
 
 class LodV2Tests(unittest.TestCase):
+    def test_no_library_lod1_never_regenerates_from_existing_ue_lods(self):
+        entry = {'kind':'staticMesh','config':{'lodPolicy':'lod1-reduction-v2'}}
+        calls = []
+        def report(obj, manual, regenerate):
+            calls.append((manual,regenerate))
+            result = self.report()
+            result['pending'] = [2,3,4,5]
+            return json.dumps(result)
+        library = types.SimpleNamespace(complete_character_lods=report)
+        with patch.object(module.unreal,'AssetHiveModelCatalogLibrary',library,create=True):
+            result = module.apply_model_lods(object(),entry)
+            module.verify_lod_report(entry,result)
+        self.assertEqual(calls,[([0],False)])
+        self.assertTrue(result['waitingForArtistLod1'])
+        self.assertEqual(result['pending'],[])
+
+    def test_equal_generated_counts_are_informational_and_do_not_prevent_save(self):
+        entry = {'kind':'staticMesh','config':{'lodPolicy':'lod1-reduction-v2','lodSources':[{'index':1}]}}
+        report = self.report()
+        for row in report['levels'][3:]: row['triangles'] = 64
+        module.verify_lod_report(entry,report)
+        self.assertIn('reductionWarning',report)
+
     def setUp(self):
         # Retain coverage of the dormant implementation for the future TA design.
         gate = patch.object(module, 'CHARACTER_SK_LODS_ENABLED', True)
@@ -102,9 +125,9 @@ class LodV2Tests(unittest.TestCase):
                     module.apply_model_lods(object(), entry, entry)
                     self.assertEqual(events, [])
 
-    def test_missing_artist_mesh_or_failed_reduction_cannot_succeed(self):
+    def test_invalid_artist_source_cannot_succeed(self):
         entry = {'config': {'lodPolicy': 'lod1-reduction-v2', 'lodSources': [{'index': 1}]}}
-        for change in ('missing', 'empty', 'generated_instead_of_artist', 'absent_report', 'broken_structure', 'old_plugin'):
+        for change in ('empty', 'generated_instead_of_artist', 'absent_report', 'old_plugin'):
             report = copy.deepcopy(self.report())
             if change == 'missing': report['missing'] = [5]
             if change == 'empty': report['levels'][1]['triangles'] = 0
@@ -114,6 +137,18 @@ class LodV2Tests(unittest.TestCase):
             if change == 'old_plugin': del report['qualityVersion']
             with self.subTest(change=change), self.assertRaises(RuntimeError):
                 module.verify_lod_report(entry, report)
+
+    def test_incomplete_automatic_lods_do_not_interrupt_model_save(self):
+        entry = {'config': {'lodPolicy': 'lod1-reduction-v2', 'lodSources': [{'index': 1}]}}
+        for change in ('missing', 'pending', 'empty', 'unverified'):
+            report = copy.deepcopy(self.report())
+            if change == 'missing': report['missing'] = [5]
+            if change == 'pending': report['pending'] = [5]
+            if change == 'empty': report['levels'][5]['triangles'] = 0
+            if change == 'unverified': report['levels'][5]['structureVerified'] = False
+            with self.subTest(change=change):
+                module.verify_lod_report(entry, report)
+                self.assertIn('reductionWarning', report)
 
     def test_old_binary_cannot_claim_v2_support(self):
         with patch.object(module.unreal, 'AssetHiveModelCatalogLibrary', types.SimpleNamespace(complete_configured_lods=lambda *a: '{}'), create=True):

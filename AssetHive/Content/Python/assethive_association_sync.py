@@ -79,7 +79,7 @@ def referenced_candidates(entry, entries, api):
             expected = {slot_identity(value) for value in slots + entry.get('associationNames', [])}
             for slot in actual:
                 material = slot.material_interface
-                if material and expected.intersection({slot_identity(slot.material_slot_name), slot_identity(material.get_name())}):
+                if material and material_stage_matches(entry, material, api) and expected.intersection({slot_identity(slot.material_slot_name), slot_identity(material.get_name())}):
                     paths.add(api.object_path(material).split('.', 1)[0])
         elif entry['kind'] == 'texture':
             # Actual parameter spellings may predate VT, or use a different
@@ -125,12 +125,28 @@ def material_slot_reference(entry, obj, entries, api):
     return False
 
 
+def material_stage_matches(entry, obj, api):
+    if entry.get('kind') == 'staticMesh' and obj:
+        saved = api.receipt(obj).get('config', {})
+        actual = saved.get('materialMode') == 'blockout' or bool(re.search(r'_Blockout(?:\.|$)', api.object_path(obj), re.I))
+        return (entry.get('config', {}).get('materialMode') == 'blockout') == actual
+    if entry.get('kind') != 'material' or not obj:
+        return True
+    config = entry.get('config', {})
+    if config.get('sourceSlotOwner') or config.get('auxiliaryOwner'):
+        return True
+    saved = api.receipt(obj).get('config', {})
+    actual_blockout = (bool(saved.get('blockoutMaterial')) and not (saved.get('sourceSlotOwner') or saved.get('auxiliaryOwner'))
+                      or bool(re.search(r'/(?:Blockout/|MI_BO_)', api.object_path(obj), re.I)))
+    return bool(config.get('blockoutMaterial')) == actual_blockout
+
+
 def blockout_slot_transition(entry, obj, entries, api):
     if entry.get('kind') != 'material' or not obj:
         return False
     owner = str(api.EAL.get_metadata_tag(obj, api.KEY) or '')
     saved = api.receipt(obj)
-    return bool(owner and owner.split(':', 1)[0] == entry['key'].split(':', 1)[0]
+    return bool(entry.get('config', {}).get('blockoutMaterial') and owner and owner.split(':', 1)[0] == entry['key'].split(':', 1)[0]
                 and ':blockout:' in owner and saved.get('config', {}).get('blockoutMaterial')
                 and material_slot_reference(entry, obj, entries, api))
 
@@ -227,6 +243,8 @@ def prepare(job, api):
                 matches = [path for name, path in index.get('StaticMesh', [])
                            if weapon_identity(name) == weapon_identity(entry['name'])
                            and same_source_weapon(entry, api.load(path), api)]
+            if entry['kind'] == 'staticMesh':
+                matches = [path for path in matches if material_stage_matches(entry, api.load(path), api)]
             if len(matches) > 1 and references and len(shared_keys) > 1 and not authoritative:
                 # A registered shared resource can still have old per-owner MI
                 # copies. Keep its canonical name when uniquely present; do not
@@ -241,6 +259,8 @@ def prepare(job, api):
                 continue
             target = old_path if old_path in matches else matches[0]
             obj = api.load(target)
+            if not material_stage_matches(entry, obj, api):
+                raise RuntimeError('Blockout 与正式材质必须分别关联，不能覆盖另一阶段的材质：' + target)
             if not obj or obj.get_class().get_name() != classes[entry['kind']]:
                 raise RuntimeError('找到的 UE 对象类型不匹配，未覆盖：' + target)
             owner = str(api.EAL.get_metadata_tag(obj, api.KEY))

@@ -8,6 +8,83 @@ from assethive_material_handoff import prepare, complete_imported_rig_bindings, 
 
 
 class RigHandoffTests(unittest.TestCase):
+    def test_multiple_new_slots_reuse_one_existing_material_without_creating_copies(self):
+        sk, sm, job = self.fixture()
+        sk['materialHandoff']['slots'] = ['MI_Body', 'M_BodySG']
+        self.run_plan(job, sm)
+        self.assertEqual(sk['externalMaterials'], {'MI_Body':'/Game/Test/MI_Body.MI_Body', 'M_BodySG':'/Game/Test/MI_Body.MI_Body'})
+        self.assertEqual(sk['materials'], {})
+        self.assertEqual(len(job['suits'][0]['entries']), 1)
+        additions = complete_imported_rig_bindings(sk, {'NewClothSection':'/Game/Test/MI_Body.MI_Body', 'NewTrimSection':'/Game/Test/MI_Body.MI_Body'})
+        self.assertEqual(additions, [])
+        self.assertEqual(sk['externalMaterials']['NewClothSection'], sk['externalMaterials']['NewTrimSection'])
+
+    def test_blockout_rig_selects_separate_static_identity_without_changing_sk_identity(self):
+        sk, sm, job = self.fixture()
+        original = (sk['key'], sk['targetPath'])
+        sk['materialHandoff'].update(slots=['MI_Body'], materialMode='blockout', staticKey='a:staticMesh:main:blockout')
+        blockout = {'config': {'materialMode': 'blockout'}, 'externalMaterials': {'MI_Body': '/Game/Test/Material/Blockout/MI_BO_Body'}}
+        lookups = []
+        def saved(key, target):
+            lookups.append(key)
+            return blockout if key == 'a:staticMesh:main:blockout' else sm if key == 'a:staticMesh:main' else None
+        prepare(job, saved, lambda key: None, lambda *args: self.fail('No geometry restriction'))
+        self.assertIn('a:staticMesh:main:blockout', lookups)
+        self.assertEqual(sk['externalMaterials'], blockout['externalMaterials'])
+        self.assertEqual((sk['key'], sk['targetPath']), original)
+
+    def test_unchanged_blockout_rig_does_not_follow_formal_sm_or_texture_update(self):
+        sk, sm, job = self.fixture()
+        sk['materialHandoff']['slots'] = ['MI_Body']
+        sk['materialHandoff']['materialMode'] = 'formal'
+        sk['materials'] = {'MI_Body': 'formal-mi'}
+        old = {'sourceHash': sk['sourceHash'], 'config': {'materialMode': 'blockout'},
+               'externalMaterials': {'MI_Body': '/Game/Test/Material/Blockout/MI_BO_Body'}}
+        self.run_plan(job, sm, old)
+        self.assertEqual(sk['externalMaterials'], old['externalMaterials'])
+        self.assertEqual(sk['materialSourceMode'], 'blockout')
+        self.assertEqual(sk['materials'], {})
+        self.assertEqual(sk['config']['materialMode'], 'blockout')
+
+    def test_formal_rig_never_borrows_blockout_sm_even_when_names_match(self):
+        sk, sm, job = self.fixture()
+        sk['materialHandoff']['slots'] = ['MI_Body']
+        sk['materialHandoff']['materialMode'] = 'formal'
+        sk['externalMaterials'] = {'MI_Body': '/Game/Test/Material/MI_Body'}
+        sm.update(config={'materialMode': 'blockout'}, externalMaterials={'MI_Body': '/Game/Test/Material/Blockout/MI_BO_Body'})
+        self.run_plan(job, sm)
+        self.assertEqual(sk['externalMaterials']['MI_Body'], '/Game/Test/Material/MI_Body')
+        self.assertEqual(sk['materialSourceMode'], 'formal')
+
+    def test_blockout_rig_never_borrows_formal_sm_and_reuses_shared_blockout_mi(self):
+        sk, sm, job = self.fixture()
+        sk['materialHandoff'].update(slots=['MI_Body'], materialMode='blockout')
+        sk['materials'] = {'MI_Body': 'a:blockout:body:mi'}
+        job['suits'][0]['entries'].append({'key':'a:blockout:body:mi','kind':'material',
+            'targetPath':'/Game/Test/Material/Blockout/MI_BO_Body','config':{'blockoutMaterial':{}}})
+        self.run_plan(job, sm)
+        self.assertEqual(sk['materials'], {'MI_Body': 'a:blockout:body:mi'})
+        self.assertEqual(sk['externalMaterials'], {})
+
+    def test_explicit_rig_source_switch_is_independent_of_unchanged_geometry(self):
+        sk, sm, job = self.fixture()
+        sk['materialHandoff'].update(slots=['MI_Body'], materialMode='formal', modeExplicit=True)
+        old = {'sourceHash': sk['sourceHash'], 'config': {'materialMode': 'blockout'},
+               'externalMaterials': {'MI_Body': '/Game/Test/Material/Blockout/MI_BO_Body'}}
+        self.run_plan(job, sm, old)
+        self.assertEqual(sk['materialSourceMode'], 'formal')
+        self.assertEqual(sk['externalMaterials']['MI_Body'], '/Game/Test/MI_Body.MI_Body')
+
+    def test_old_blockout_bindings_do_not_create_a_config_only_sk_update(self):
+        sk, sm, job = self.fixture()
+        sk['materialHandoff'].update(slots=['MI_Body'], materialMode='formal')
+        old = {'sourceHash':sk['sourceHash'], 'config':dict(sk['config']),
+               'externalMaterials':{'MI_Body':'/Game/Test/Material/Blockout/MI_BO_Body'}}
+        self.run_plan(job, sm, old)
+        self.assertEqual(sk['materialSourceMode'],'blockout')
+        self.assertEqual(sk['config'],old['config'])
+        self.assertEqual(sk['externalMaterials'],old['externalMaterials'])
+
     def fixture(self):
         sk = {'key': 'a:skeletalMesh:main', 'kind': 'skeletalMesh', 'name': 'SK_Any_01', 'sourceHash': 'new',
               'targetPath': '/Game/Test/SK_Any_01', 'config': {'family': 'monster'}, 'materials': {},

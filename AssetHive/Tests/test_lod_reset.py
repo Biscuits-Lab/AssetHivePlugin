@@ -29,7 +29,8 @@ class LodResetTests(unittest.TestCase):
 
     def test_final_verification_rejects_residual_lods(self):
         entry = {'config': {'lodReset': 'new', 'lodResetBaseCount': 1}}
-        for report in [None, {'count': 6, 'levels': [{'index': 0}, {'index': 1}]}]:
+        for report in [None, {'count': 6, 'levels': [{'index': 0}, {'index': 1}]},
+                       {'waitingForArtistLod1': True, 'count': 6, 'levels': [{'index': 0}, {'index': 1}]}]:
             with self.assertRaisesRegex(RuntimeError, '旧 LOD 清理未完成'):
                 module.verify_lod_report(entry, report)
 

@@ -206,7 +206,7 @@ FString UAssetHiveModelCatalogLibrary::CompleteCharacterLods(UObject* Model, con
     for (int32 Index : ManualLevels) {
         if (!HasManual(Index) || Triangles(Index) <= 0) MissingManual.Add(MakeShared<FJsonValueNumber>(Index));
     }
-    const bool bHasLod1 = HasManual(1) && Triangles(1) > 0;
+    const bool bHasLod1 = ManualLevels.Contains(1) && HasManual(1) && Triangles(1) > 0;
     const bool bPlanLod1 = bHasLod1 || (!bRegenerate && ManualLevels.Contains(1));
     auto BaseIndex = [&](int32 Index) {
         int32 Base = 1;
@@ -219,7 +219,7 @@ FString UAssetHiveModelCatalogLibrary::CompleteCharacterLods(UObject* Model, con
     for (int32 Index = 1; Index <= 4; ++Index) if (HasManual(Index)) {
         SourceStructures.Add(Index, DescribeLodStructure(Sk, Sm, Index));
         const FMeshDescription* Description = Sk ? Sk->GetMeshDescription(Index) : Sm->GetMeshDescription(Index);
-        if (Description) SourceHashes.Add(Index, TEXT("graded-v2:targets-40-15-10-2:") + FString::FromInt(Index) + TEXT(":") + FStaticMeshOperations::ComputeSHAHash(*Description, true).ToString());
+        if (Description) SourceHashes.Add(Index, TEXT("direct-v3:targets-40-15-10-2:") + FString::FromInt(Index) + TEXT(":") + FStaticMeshOperations::ComputeSHAHash(*Description, true).ToString());
     }
     // Targets are fractions of artist LOD1, even when a later manual LOD is
     // used as the reduction source. Never overwrite manually supplied levels.
@@ -230,8 +230,7 @@ FString UAssetHiveModelCatalogLibrary::CompleteCharacterLods(UObject* Model, con
     auto SourceKey = [](int32 Index) { return FString::Printf(TEXT("AssetHive.LodSource.%d"), Index); };
     auto QualityPasses = [&](int32 Index) {
         const auto* Structure = SourceStructures.Find(BaseIndex(Index));
-        return Structure && Triangles(Index) > 0 && Triangles(Index) <= Triangles(BaseIndex(Index))
-            && AssetHiveLodQuality::PreservesStructure(*Structure, DescribeLodStructure(Sk, Sm, Index), AssetHiveLodQuality::BoundsTolerance(TargetRatio(Index, BaseIndex(Index))));
+        return Structure && Triangles(Index) > 0 && Triangles(Index) <= Triangles(BaseIndex(Index));
     };
     const ITargetPlatform* Platform = GetTargetPlatformManagerRef().GetRunningTargetPlatform();
     for (int32 Index = 2; Index <= 5; ++Index) {
@@ -290,23 +289,8 @@ FString UAssetHiveModelCatalogLibrary::CompleteCharacterLods(UObject* Model, con
             Settings.WeldingThreshold = 0.f;
             Sm->ClearMeshDescription(Index);
             Sm->GetOutermost()->GetMetaData().RemoveValue(Sm, *GeneratedLodKey(Index));
-            if (const FMeshDescription* Artist = Sm->GetMeshDescription(Base)) {
-                FMeshDescription Reduced;
-                if (AssetHiveStaticLodReduction::Reduce(*Artist, Ratio, Reduced)) {
-                    if (Index > 2 && IsComponentLod(Sm, Index - 1)) {
-                        const FMeshDescription* Previous = Sm->GetMeshDescription(Index - 1);
-                        if (Previous && Previous->Triangles().Num() < Reduced.Triangles().Num()
-                            && AssetHiveLodQuality::PreservesStructure(AssetHiveStaticLodReduction::Describe(*Artist), AssetHiveStaticLodReduction::Describe(*Previous), AssetHiveLodQuality::BoundsTolerance(Ratio))) {
-                            Reduced = *Previous;
-                        }
-                    }
-                    Sm->CreateMeshDescription(Index, MoveTemp(Reduced));
-                    Sm->CommitMeshDescription(Index);
-                    Settings.PercentTriangles = 1.f;
-                    Settings.BaseLODModel = Index;
-                    Sm->GetOutermost()->GetMetaData().SetValue(Sm, *GeneratedLodKey(Index), TEXT("2"));
-                }
-            }
+            // Reduce the full artist mesh directly; do not restore per-piece
+            // geometry when topology or silhouette differs at distant LODs.
             // Engine-calculated screen sizes adapt to the resulting mesh bounds.
             Sm->SetAutoComputeLODScreenSize(true);
         }

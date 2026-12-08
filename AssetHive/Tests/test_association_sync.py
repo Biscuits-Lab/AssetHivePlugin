@@ -11,6 +11,33 @@ spec.loader.exec_module(module)
 
 
 class AssociationSyncTests(unittest.TestCase):
+    def test_formal_and_blockout_static_meshes_with_the_same_base_name_remain_separate(self):
+        formal = self.weapon_entry('SM_WP_Test_Beast_02_Bow')
+        blockout = dict(formal, key='two:bow:blockout', name=formal['name']+'_Blockout', config={'materialMode':'blockout'})
+        for row, suffix in [(formal,''),(blockout,'_Blockout')]:
+            objects = {}
+            for stage in ['', '_Blockout']:
+                target = '/Game/Old/SM_WP_Test_Beast_02_Bow'+stage
+                obj = self.weapon_obj(target)
+                obj.owner = ''
+                objects[target] = obj
+            self.prepare([row],objects)
+            self.assertEqual(row['associationExistingPath'], '/Game/Old/SM_WP_Test_Beast_02_Bow'+suffix)
+
+    def test_blockout_and_formal_materials_cannot_be_associated_across_stages(self):
+        from unittest.mock import patch
+        obj = object()
+        api = types.SimpleNamespace(KEY='owner', EAL=types.SimpleNamespace(get_metadata_tag=lambda *args:'a:staticMesh:head:blockout:abc:mi'),
+            receipt=lambda obj:{'config':{'blockoutMaterial':{'color':[1,0,0]}}},
+            object_path=lambda obj:'/Game/Test/Material/Blockout/MI_BO_Body')
+        formal = {'key':'a:material:body','kind':'material','config':{}}
+        blockout = {'key':'a:blockout:abc:mi','kind':'material','config':{'blockoutMaterial':{'color':[1,0,0]}}}
+        self.assertFalse(module.material_stage_matches(formal,obj,api))
+        self.assertTrue(module.material_stage_matches(blockout,obj,api))
+        with patch.object(module,'material_slot_reference',return_value=True):
+            self.assertFalse(module.blockout_slot_transition(formal,obj,[],api))
+            self.assertTrue(module.blockout_slot_transition(blockout,obj,[],api))
+
     def test_repeated_outfit_prefix_is_canonical_but_other_variants_are_distinct(self):
         self.assertEqual(module.identity('T_M01_Medium005_M01_Medium005_Example_Head_D'), module.identity('T_M01_Medium005_Example_Head_D'))
         self.assertNotEqual(module.identity('T_M01_Medium005_M01_Medium006_Example_Head_D'), module.identity('T_M01_Medium005_Example_Head_D'))
@@ -22,7 +49,7 @@ class AssociationSyncTests(unittest.TestCase):
         module.unreal.AssetRegistryHelpers = types.SimpleNamespace(get_asset_registry=lambda: types.SimpleNamespace(get_assets_by_path=lambda root, **kwargs: [row for row in rows if str(row.package_name).startswith(root + '/')]))
         api = types.SimpleNamespace(read_registry=lambda: records or {}, KEY='owner', load=objects.get,
                                     EAL=types.SimpleNamespace(get_metadata_tag=lambda obj, key: obj.owner),
-                                    legacy_blockout_key_matches=lambda *args: False, receipt=lambda obj: {}, object_path=lambda obj: obj.get_path_name(),
+                                    legacy_blockout_key_matches=lambda *args: False, receipt=lambda obj: {}, object_path=lambda obj: obj.get_path_name() if hasattr(obj, 'get_path_name') else next(path for path, value in objects.items() if value is obj),
                                     imported_source_matches=lambda obj, entry, receipt: bool(entry.get('sourceHash') and entry['sourceHash'] == getattr(obj, 'source_hash', None)))
         job = {'associationSync': True, 'pathOnly': path_only, 'associationSearchPath': search_path, 'suits': [{'entries': entries}]}
         module.prepare(job, api)
@@ -116,7 +143,7 @@ class AssociationSyncTests(unittest.TestCase):
         material = types.SimpleNamespace(get_name=lambda: 'MI_Test_Head', get_path_name=lambda: '/Game/Old/MI_Test_Head.MI_Test_Head')
         mesh = types.SimpleNamespace(owner='', get_class=lambda: types.SimpleNamespace(get_name=lambda: 'StaticMesh'),
                                      get_editor_property=lambda name: [types.SimpleNamespace(material_slot_name='MI_Test_Head', material_interface=material)])
-        entry = {'key':'one:mesh', 'kind':'staticMesh', 'name':'SM_Test_Head', 'targetPath':'/Game/New/SM_Test_Head', 'config':{},
+        entry = {'key':'one:mesh', 'kind':'staticMesh', 'name':'SM_Test_Head', 'targetPath':'/Game/New/SM_Test_Head', 'config':{'materialMode':'blockout'},
                  'unresolvedMaterials':['MI_Test_Head', 'MI_Unknown'], 'externalMaterials':{}}
         self.prepare([entry], {'/Game/Old/SM_Test_Head_Blockout':mesh})
         self.assertEqual(entry['targetPath'], '/Game/Old/SM_Test_Head_Blockout')

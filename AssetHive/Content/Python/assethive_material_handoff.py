@@ -77,14 +77,51 @@ def complete_imported_rig_bindings(entry, actual_slots):
 def _prepare_rig(entry, planned, saved_entry, material_path):
     """Names identify bindings; the rig owns geometry, slot count and ordering."""
     handoff = entry['materialHandoff']
-    static_key = entry['key'].replace(':skeletalMesh:', ':staticMesh:')
+    static_key = handoff.get('staticKey') or entry['key'].replace(':skeletalMesh:', ':staticMesh:')
     static = saved_entry(static_key, handoff.get('staticTargetPath')) or planned.get(static_key) or {}
     saved = saved_entry(entry['key'], entry.get('targetPath')) or {}
+    same_delivery = bool(saved.get('sourceHash') and saved['sourceHash'] == entry.get('sourceHash'))
+    old_paths = list(saved.get('externalMaterials', {}).values()) + [material_path(key) for key in saved.get('materials', {}).values()]
+    saved_mode = saved.get('materialSourceMode') or ('blockout' if saved.get('config', {}).get('materialMode') == 'blockout'
+        or any(re.search(r'/(?:Blockout/|MI_BO_)', path or '', re.I) for path in old_paths) else 'formal')
+    mode = handoff.get('materialMode', entry.get('config', {}).get('materialMode', 'formal'))
+    if same_delivery and not handoff.get('modeExplicit'):
+        mode = saved_mode
+    switch_mode = bool(handoff.get('modeExplicit') and mode != saved_mode)
+    if same_delivery and not switch_mode:
+        if 'blockoutFallback' in saved.get('config', {}):
+            entry['config']['blockoutFallback'] = saved['config']['blockoutFallback']
+        else:
+            entry['config'].pop('blockoutFallback', None)
+    entry['materialSourceMode'] = mode
+    if same_delivery and not switch_mode:
+        if 'materialMode' in saved.get('config', {}):
+            entry['config']['materialMode'] = saved['config']['materialMode']
+        else:
+            entry['config'].pop('materialMode', None)
+    elif mode == 'blockout':
+        entry['config']['materialMode'] = mode
+    else:
+        entry['config'].pop('materialMode', None)
+        entry['config'].pop('blockoutFallback', None)
+    if static.get('config', {}).get('materialMode', 'formal') != mode:
+        static = planned.get(static_key) or {}
+        if static.get('config', {}).get('materialMode', 'formal') != mode:
+            static = {}
+    def compatible(binding):
+        path = material_path(binding[1]) if binding[0] == 'managed' else binding[1]
+        # Public skin/eye/rig-added materials are independent of SM appearance.
+        blockout = bool(re.search(r'/(?:Blockout/|MI_BO_)', path or '', re.I))
+        if mode == 'formal':
+            return not blockout
+        material = planned.get(binding[1], {}) if binding[0] == 'managed' else {}
+        return blockout or bool(material.get('config', {}).get('sourceSlotOwner'))
     def bindings(source):
         rows = {slot: ('external', path) for slot, path in source.get('externalMaterials', {}).items() if path}
         rows.update({slot: ('managed', key) for slot, key in source.get('materials', {}).items() if key})
         return rows
     static_bindings = bindings(static)
+    static_bindings = {slot: binding for slot, binding in static_bindings.items() if compatible(binding)}
     # A material's own name is useful when the artist renamed the visible slot.
     def match(slot):
         identity = _slot_identity(slot)
@@ -97,7 +134,7 @@ def _prepare_rig(entry, planned, saved_entry, material_path):
     slots = list(handoff.get('slots', []))
     # When only materials change, keep UE-only slots/geometry. A new FBX is the
     # rigger's new delivery and is allowed to remove obsolete slots.
-    if saved.get('sourceHash') and saved['sourceHash'] == entry.get('sourceHash'):
+    if same_delivery:
         slots = list(dict.fromkeys(slots + list(saved.get('slotNames', [])) + list(old)))
     explicit = set(handoff.get('explicitSlots', []))
     entry['materials'], entry['externalMaterials'], entry['unresolvedMaterials'] = {}, {}, []
@@ -106,25 +143,33 @@ def _prepare_rig(entry, planned, saved_entry, material_path):
     additions = []
     roles = entry.get('heroSharedRoles', {})
     for slot in slots:
-        binding = original.get(slot) if slot in explicit else match(slot)
-        origin = 'selected' if slot in explicit and binding else 'static' if binding else ''
+        keep = same_delivery and not switch_mode and slot not in explicit
+        binding = old.get(slot) if keep else None
+        origin = 'existing' if binding else ''
+        if not binding:
+            binding = original.get(slot) if slot in explicit else match(slot)
+            origin = 'selected' if slot in explicit and binding else 'static' if binding else ''
         if not binding:
             binding = original.get(slot)
             origin = 'library' if binding else ''
+        if binding and origin != 'existing' and slot not in explicit and not compatible(binding):
+            binding, origin = None, ''
         if not binding and slot in roles:
             entry['materialBindings'].append({'slot': slot, 'origin': 'shared'})
             continue
         if not binding and slot not in explicit:
             binding = old.get(slot)
+            if binding and not compatible(binding):
+                binding = None
             origin = 'existing' if binding else ''
-            if binding:
-                owned = _source_material(entry, slot)
-                own_path = material_path(owned['key']) or owned['targetPath']
-                if binding == ('managed', owned['key']) or (binding[0] == 'external' and binding[1].split('.')[0].casefold() == own_path.split('.')[0].casefold()):
-                    # Keep our generated MI managed on later sends. Converting
-                    # it into an external reference would lose FBX edits and
-                    # report a change on an otherwise identical second send.
-                    binding = None
+        if binding and origin == 'existing':
+            owned = _source_material(entry, slot)
+            own_path = material_path(owned['key']) or owned['targetPath']
+            if binding == ('managed', owned['key']) or (binding[0] == 'external' and binding[1].split('.')[0].casefold() == own_path.split('.')[0].casefold()):
+                # Keep our generated MI managed on later sends. Converting
+                # it into an external reference would lose FBX edits and
+                # report a change on an otherwise identical second send.
+                binding = None
         if not binding:
             material = _source_material(entry, slot)
             additions.append(material)

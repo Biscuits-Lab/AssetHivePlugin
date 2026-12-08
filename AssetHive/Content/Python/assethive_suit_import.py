@@ -63,12 +63,26 @@ def slot_name(slot):
 
 
 def mapped_slot_name(name, entry):
-    """Resolve UE FBX dot sanitization only when the source slot is unique."""
+    """Resolve UE FBX dot/space sanitization only for one source slot."""
     names = set(entry.get('materials', {})) | set(entry.get('externalMaterials', {}))
     if name in names:
         return name
-    matches = [source for source in names if source.replace('.', '_') == name]
+    matches = [source for source in names if re.sub(r'[.\s]', '_', source).casefold() == name.casefold()]
     return matches[0] if len(matches) == 1 else name
+
+
+def unused_static_material_slot(obj, slot):
+    """FBX reimport can retain old slots that no LOD0 triangle references."""
+    catalog = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
+    if not catalog or not hasattr(catalog, 'get_static_material_geometry'):
+        return False
+    try:
+        geometry = json.loads(catalog.get_static_material_geometry(obj))
+        used = {name.casefold() for name in geometry}
+        names = {str(slot.material_slot_name).casefold(), slot_name(slot).casefold()}
+        return bool(used) and not names.intersection(used)
+    except Exception:
+        return False
 
 
 def receipt(obj, previous=None):
@@ -148,6 +162,8 @@ def same_mesh_source(saved, entry):
 
 def preserve_existing_character_layout(entry, previous, resolved_path=None):
     """New Monster/NPC directory rules apply to new assets, not implicit moves."""
+    if entry.get('ownerRename'):
+        return  # An explicit whole-asset rename overrides only this owner's old location.
     if entry.get('monsterWeaponNamingVersion') == 1 and not previous.get('associationCanonicalPath'):
         old = previous.get('targetPath', '')
         directory, _, name = old.rpartition('/')
@@ -197,6 +213,13 @@ def preserve_existing_character_layout(entry, previous, resolved_path=None):
 
 
 def legacy_blockout_key_matches(entry, old_key, saved):
+    selected = entry.get('legacyBlockoutKey')
+    shared = re.fullmatch(r'([^:]+):blockout:([a-f0-9]{16}):mi', entry.get('key', ''))
+    old = re.fullmatch(r'([^:]+):(?:staticMesh|skeletalMesh):.+:blockout:([a-f0-9]{12}|[a-f0-9]{16}):mi', old_key or '')
+    if (selected == old_key and shared and old and shared[1] == old[1] and shared[2].startswith(old[2])
+            and entry.get('kind') == saved.get('kind') == 'material'
+            and 'blockoutMaterial' in entry.get('config', {}) and 'blockoutMaterial' in saved.get('config', {})):
+        return True
     """同一主体同一槽的旧 12 位标识升级，保持 UE 材质对象及引用。"""
     current = re.fullmatch(r'(.+:blockout:)([a-f0-9]{16}):mi', entry.get('key', ''))
     previous = re.fullmatch(r'(.+:blockout:)([a-f0-9]{12}):mi', old_key or '')
@@ -210,6 +233,17 @@ def legacy_blockout_key_matches(entry, old_key, saved):
 def legacy_export_matches(entry, old_key, saved):
     """Match only the same exported resource after its AssetHive owner ID changed."""
     if legacy_blockout_key_matches(entry, old_key, saved):
+        return True
+    # The stage suffix was added to static mesh identities after older
+    # Blockout imports. Accept only this same owner's same part and object,
+    # with existing Blockout evidence; never reinterpret a formal mesh.
+    if (old_key and entry.get('kind') == saved.get('kind') == 'staticMesh'
+            and entry.get('key') == old_key + ':blockout'
+            and entry.get('config', {}).get('materialMode') == 'blockout'
+            and (saved.get('config', {}).get('materialMode') == 'blockout'
+                 or re.search(r'_Blockout(?:\.|$)', saved.get('targetPath', ''), re.I))
+            and saved.get('targetPath')
+            and same_ue_package(saved['targetPath'], entry.get('targetPath'))):
         return True
     if not old_key or ':' not in old_key or ':' not in entry.get('key', ''):
         return False
@@ -708,6 +742,44 @@ def imported_bone_name(name):
     return re.sub(r'[.,/`%]', '_', name.rsplit(':', 1)[-1]).strip().replace(' ', '-').lower()
 
 
+_skeleton_source_bones = {}
+
+
+def native_source_skeleton_bones(entry):
+    """Use the UE FBX importer on a private transient rig, never the shared rig."""
+    catalog = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
+    if not catalog or not all(hasattr(catalog, name) for name in
+                              ('parse_link_mesh_source', 'get_link_skeleton_bones', 'release_link_mesh_source')):
+        raise RuntimeError('请更新 UE 插件，以按实际导入骨架核对骨骼变化。')
+    source = entry['sourcePath']
+    stat = os.stat(source)
+    key = (source, entry.get('sourceHash'), stat.st_size, stat.st_mtime_ns)
+    if key in _skeleton_source_bones:
+        return _skeleton_source_bones[key]
+    with open(source, 'rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != entry.get('sourceHash'):
+            raise RuntimeError('绑定文件在检查后发生变化，请重新检查。')
+    parsed = None
+    try:
+        # No assigned Skeleton: even a hierarchy conflict cannot touch the real one.
+        parsed = catalog.parse_link_mesh_source(unreal.SkeletalMesh(), source)
+        if not parsed:
+            raise RuntimeError('UE 无法解析绑定文件骨架，请检查 FBX。')
+        bones = json.loads(catalog.get_link_skeleton_bones(parsed.get_editor_property('skeleton')))
+        if not bones:
+            raise RuntimeError('UE 导入结果没有可用骨骼。')
+        after = os.stat(source)
+        if (after.st_size, after.st_mtime_ns) != (stat.st_size, stat.st_mtime_ns):
+            raise RuntimeError('绑定文件在解析过程中发生变化，请重新检查。')
+        if len(_skeleton_source_bones) >= 64:
+            _skeleton_source_bones.clear()
+        _skeleton_source_bones[key] = bones
+        return bones
+    finally:
+        if parsed:
+            catalog.release_link_mesh_source(parsed)
+
+
 def resolve_hero_shared_materials(entry):
     config = entry.get('config', {})
     if config.get('heroPart'):
@@ -816,6 +888,8 @@ def validate_entry(entry, deleted_owners=()):
         entry.pop('skeletonAddedBones', None)
         entry.pop('skeletonParentChanges', None)
         entry.pop('skeletonConflict', None)
+        if entry.get('skeletonImportRequired') is False:
+            return
         owned = owned_skeleton_entry(entry)
         skeleton = validate_weapon_helper(entry, entry.get('skeletonPath', ''), entry['key'] + ':skeleton', unreal.Skeleton, deleted_owners) if owned else load(entry.get('skeletonPath'))
         catalog = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
@@ -826,8 +900,10 @@ def validate_entry(entry, deleted_owners=()):
         if weapon_physics_enabled(entry):
             validate_weapon_helper(entry, entry['config'].get('physicsAssetPath', ''), entry['key'] + ':physics', unreal.PhysicsAsset, deleted_owners)
         target = {bone['name'].lower(): bone['parent'].lower() for bone in entry.get('targetBones', [])}
+        source_bones = native_source_skeleton_bones(entry)
+        entry['bones'] = source_bones
         incoming = [{'name': imported_bone_name(bone['name']), 'parent': imported_bone_name(bone['parent']),
-                     'rootParents': [imported_bone_name(name) for name in bone.get('rootParents', [])]} for bone in entry.get('bones', [])]
+                     'rootParents': [imported_bone_name(name) for name in bone.get('rootParents', [])]} for bone in source_bones]
         if len({bone['name'] for bone in incoming}) != len(incoming):
             raise RuntimeError('骨骼名称规范化后重名；请由绑定人员整理')
         incoming_parents = {bone['name']: bone['parent'] for bone in incoming}
@@ -859,6 +935,10 @@ def validate_entry(entry, deleted_owners=()):
         incompatible = [bone for bone in incoming if not parent_matches(bone)]
         parent_conflicts = [bone for bone in incompatible if bone['name'] in target]
         if parent_conflicts:
+            # Report valid additions before the pending parent-change error.
+            # Both inspections must describe the same confirmed change set.
+            entry['skeletonAddedBones'] = [bone['name'] for bone in incoming
+                                           if bone['name'] not in target and compatible_addition(bone['name'])]
             import assethive_skeleton_policy
             proposal = assethive_skeleton_policy.conflict(entry, incoming, target, parent_conflicts)
             entry['skeletonConflict'] = proposal
@@ -1175,6 +1255,13 @@ def inspect(job):
             obj = matches[0] if matches else target_obj or (legacy_matches[0] if legacy_matches else None)
             previous = records.get(entry['key'], {})
             previous_obj = load(previous.get('path'))
+            if obj and not association_rules.material_stage_matches(entry, obj, association_api):
+                # Old location links may point production material keys at a
+                # Blockout MI. Keep that MI and use the production destination.
+                candidate = load(entry['targetPath'])
+                if candidate and not association_rules.material_stage_matches(entry, candidate, association_api):
+                    raise RuntimeError('目标位置属于另一阶段的材质；Blockout 与正式材质不能互相覆盖。')
+                obj, previous, previous_obj = candidate, {}, None
             previous_owner = str(EAL.get_metadata_tag(previous_obj, KEY) or '') if previous_obj else ''
             shared_keys = set(entry.get('sharedReferenceKeys', [])) | set(entry.get('associationReferenceKeys', []))
             if (previous_owner and previous_owner not in shared_keys | {entry['key']}
@@ -1215,6 +1302,16 @@ def inspect(job):
                            message='沿用已对应的材质，不新建黑色材质。')
                 rows.append(row)
                 continue
+            if entry['kind'] == 'skeletalMesh':
+                # Recompute on every check, including apply's recheck. This flag
+                # is never trusted from the desktop or a previous receipt.
+                entry['skeletonImportRequired'] = True
+                if obj and entry.get('skeletonPath') and hasattr(obj, 'get_editor_property'):
+                    actual_skeleton = obj.get_editor_property('skeleton')
+                    prior = receipt(obj, previous)
+                    if (same_ue_package(object_path(actual_skeleton), entry.get('skeletonPath'))
+                            and (same_mesh_source(prior, entry) or imported_source_matches(obj, entry))):
+                        entry['skeletonImportRequired'] = False
             validate_entry(entry, deleted_owners)
             if obj:
                 check_existing_mesh_slots(obj, entry, previous)
@@ -1253,7 +1350,15 @@ def inspect(job):
                     # A material handoff can change the effective plan after the
                     # desktop fingerprint was computed. Compare actual fields.
                     same_fingerprint = not entry.get('materialHandoff') and saved.get('fingerprint') == entry['fingerprint']
-                    row['action'] = 'unchanged' if same_fingerprint or same_entry_content(saved, entry) else 'updated'
+                    same_content = same_entry_content(saved, entry)
+                    if not same_content and entry['kind'] == 'skeletalMesh' and same_mesh_source(saved, entry):
+                        comparable = {**entry, 'materials': saved.get('materials'), 'externalMaterials': saved.get('externalMaterials')}
+                        if same_entry_content(saved, comparable):
+                            # Handoff resolves managed bindings into actual UE
+                            # paths. That representation change is not an edit.
+                            import assethive_content_compare
+                            same_content = not assethive_content_compare.mesh_material_changes(obj, entry, records, planned, association_api)
+                    row['action'] = 'unchanged' if same_fingerprint or same_content else 'updated'
                     if row['action'] == 'updated':
                         row['message'] = '将更新已关联位置，不会新增一份。'
                         if entry['kind'] == 'texture':
@@ -1283,6 +1388,8 @@ def inspect(job):
                         if collision and collision != obj:
                             raise RuntimeError('改名目标已被其他 UE 对象占用')
                         row['action'] = 'renamed' if row['action'] == 'unchanged' else 'updatedRenamed'
+                        if entry.get('ownerRename'):
+                            row['message'] = '整套改名：将资源移至新资产文件夹并保留引用。'
                     if entry['kind'] == 'material' and row['action'] not in ('unchanged', 'renamed'):
                         current = current_material_values(obj, entry)
                         row['currentMaterial'] = current
@@ -1311,6 +1418,8 @@ def inspect(job):
                 row['skeletonConflict'] = entry['skeletonConflict']
             row['skeletonPath'] = entry.get('skeletonPath', '')
             row['skeletonAddedBones'] = entry.get('skeletonAddedBones', [])
+            row['materialSourceMode'] = entry.get('materialSourceMode', entry.get('config', {}).get('materialMode', 'formal'))
+            row['sourceHash'] = entry.get('sourceHash', '')
             row['submissionWarnings'] = skeleton_submission_warnings(entry, skeleton_warnings)
         if entry.get('config', {}).get('untexturedBlack') and row['status'] not in ('blocked', 'failed'):
             row['message'] = '未找到贴图，使用黑色材质实例'
@@ -1472,8 +1581,14 @@ def lod_policy_report(obj, entry, regenerate=False, source_changed=True):
     if not library or not hasattr(library, method):
         raise RuntimeError('请更新 AssetHive UE 插件并重启编辑器，以使用自适应 LOD')
     manual = [0] + [source['index'] for source in entry.get('config', {}).get('lodSources', [])]
+    waiting_for_lod1 = policy == 'lod1-reduction-v2' and entry.get('kind') == 'staticMesh' and 1 not in manual
+    if waiting_for_lod1:
+        regenerate = False
     args = (obj, manual, regenerate, source_changed) if policy == 'lod1-reduction-v2' and hasattr(library, 'get_character_lod_quality_version') else (obj, manual, regenerate)
-    return json.loads(getattr(library, method)(*args))
+    report = json.loads(getattr(library, method)(*args))
+    if waiting_for_lod1:
+        report.update(waitingForArtistLod1=True, pending=[], missingManual=[], automatic=[], missing=[1])
+    return report
 
 
 def verify_lod_report(entry, report):
@@ -1496,15 +1611,18 @@ def verify_lod_report(entry, report):
     manual = [0] + [s['index'] for s in entry.get('config', {}).get('lodSources', [])]
     if report.get('missingManual') or any(levels.get(i, {}).get('triangles', 0) <= 0 or levels[i].get('source') != 'imported' for i in manual):
         raise RuntimeError('UE 美术 LOD 未正确挂入或网格为空，请重新发送')
+    if report.get('waitingForArtistLod1') and entry.get('kind') == 'staticMesh' and 1 not in manual:
+        return
     if entry.get('config', {}).get('skinLodSource') or 1 in levels and levels[1].get('source') in ('imported', 'existing'):
         if report.get('missing') or report.get('pending') or any(levels.get(i, {}).get('triangles', 0) <= 0 or (levels[i].get('source') == 'generated' and not levels[i].get('structureVerified')) for i in range(2, 6)):
-            raise RuntimeError('UE LOD2–5 自动减面未完成，请检查减面模块并重试')
+            report['reductionWarning'] = '模型已保存；自动 LOD 尚未全部生成，实际等级和面数见下方记录。'
+            return
         stalled = [i for i in range(2, 6) if levels[i].get('source') == 'generated'
                    and levels.get(i - 1, {}).get('triangles', 0) > 2
                    and levels[i]['triangles'] >= levels[i - 1]['triangles']]
         if stalled:
             counts = '；'.join('LOD%d=%d，LOD%d=%d' % (i - 1, levels[i - 1]['triangles'], i, levels[i]['triangles']) for i in stalled)
-            raise RuntimeError('自动 LOD 没有继续减面：' + counts + '。请联系 TA 检查自动减面结果；不能将这些等级记为已完成。')
+            report['reductionWarning'] = '模型已更新；自动 LOD 实际面数：' + counts
 
 
 def reset_base_only(entry):
@@ -1549,6 +1667,8 @@ def apply_model_lods(obj, entry, previous=None):
         return None
     levels = entry.get('config', {}).get('lodSources', [])
     adaptive = entry.get('config', {}).get('lodPolicy') in ('existing-settings-v1', 'lod1-reduction-v2')
+    if entry.get('kind') == 'staticMesh' and entry.get('config', {}).get('lodPolicy') == 'lod1-reduction-v2' and not any(source.get('index') == 1 for source in levels):
+        return lod_policy_report(obj, entry)
     if not levels and not adaptive:
         return
     validate_lod_sources(entry)
@@ -1894,7 +2014,8 @@ def apply_job(job):
         raise RuntimeError('骨架修改尚未确认，未开始发送。')
     import assethive_skeleton_policy
     assethive_skeleton_policy.validate_batch([entry for suit in job['suits'] for entry in suit['entries']
-                                             if job.get('decisions', {}).get(entry['key']) != 'skip'])
+                                             if job.get('decisions', {}).get(entry['key']) != 'skip'
+                                             and entry.get('skeletonImportRequired') is not False])
     if any(row['action'] not in ('unchanged', 'retained') and job.get('decisions', {}).get(row['key']) != 'skip'
            and row['status'] != 'blocked' for row in checked['entries']):
         issue = source_control_issue()
@@ -2101,6 +2222,8 @@ def apply_job(job):
                                 slot.material_interface = resolved[entry['materials']['DefaultMaterial']]
                             elif entry.get('config', {}).get('family') == 'item' and entry['config'].get('deferMaterials'):
                                 pass  # No Item master has been selected; keep existing/default binding.
+                            elif entry['kind'] == 'staticMesh' and unused_static_material_slot(obj, slot):
+                                pass  # Retain an unused legacy slot; it has no new surface to bind.
                             else:
                                 raise RuntimeError('导入后材质槽无法匹配：' + name)
                             # UE Python returns struct copies from array iteration.
@@ -2139,6 +2262,14 @@ def apply_job(job):
                         if alias != key:
                             records.pop(alias, None)
                 row['path'] = object_path(obj)
+                if entry.get('ownerRename') and row['action'] in ('renamed', 'updatedRenamed'):
+                    import assethive_link_only as link_store
+                    links = link_store.read_links()
+                    if key in links:
+                        links[key] = {**links[key], 'path': row['path'], 'targetPath': entry['targetPath'],
+                                      'associationExistingPath': entry['targetPath'],
+                                      'associationCanonicalPath': entry['targetPath']}
+                        link_store.write_links(links)
                 row['status'] = 'unchanged' if row['action'] == 'unchanged' else 'success'
                 resolved[key] = obj
                 if entry['kind'] == 'skeletalMesh' and row['action'] != 'unchanged':
@@ -2158,11 +2289,14 @@ def apply_job(job):
                         row.pop('message', None)
                     lod_report = lod_policy_report(obj, entry)
                     if lod_report:
+                        verify_lod_report(entry, lod_report)
+                        if lod_report.get('reductionWarning'):
+                            row['message'] = lod_report['reductionWarning']
                         row['lodReport'] = lod_report
                         if lod_report.get('waitingForRig'):
                             row['message'] = '等待新版骨骼模型：已保留 SK LOD0 并清理旧 SK LOD1–5；SM 保持正常。新版 SK 发送后将使用已有 SM LOD1 自动生成。'
                         missing = lod_report.get('missing', [])
-                        if missing:
+                        if missing and not lod_report.get('reductionWarning'):
                             prefix = '模型保持不变；' if row['status'] == 'unchanged' else '模型已发送；'
                             warning = (prefix + '请补充美术 LOD1 后自动生成 LOD2–5。' if entry.get('config', {}).get('lodPolicy') == 'lod1-reduction-v2'
                                        else prefix + '、'.join('LOD' + str(index) for index in missing) + ' 未生成，请在 UE 配置对应减面设置后重试发送。已提供的美术 LOD 保持不变。')
@@ -2198,7 +2332,7 @@ def apply_job(job):
 
 def suit_status(job):
     if job.get('capabilityProbe'):
-        capabilities = ['characterAssociationSearchPathV1', 'characterPublicMaterialsV1', 'characterStatusV2', 'characterLinkOnlyV1', 'characterLodResetV2', 'characterBlockoutV1', 'characterBlockoutInstancesV2', 'characterShadingMaskV1', 'characterMaterialHandoffV1', 'characterMaterialHandoffV2', 'characterAssociationSyncV1', 'characterPathAssociationV1', 'characterSharedReferencesV1']
+        capabilities = ['characterModelStagesV1', 'characterUpdateScopeV1', 'characterAssociationSearchPathV1', 'characterPublicMaterialsV1', 'characterStatusV2', 'characterLinkOnlyV1', 'characterLodResetV2', 'characterBlockoutV1', 'characterBlockoutInstancesV2', 'characterShadingMaskV1', 'characterMaterialHandoffV1', 'characterMaterialHandoffV2', 'characterAssociationSyncV1', 'characterPathAssociationV1', 'characterSharedReferencesV1']
         library = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
         if library and hasattr(library, 'query_character_status_assets'):
             capabilities.append('characterStatusV3')

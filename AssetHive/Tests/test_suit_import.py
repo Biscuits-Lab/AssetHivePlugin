@@ -53,6 +53,17 @@ class Asset:
 
 
 class SuitImportTests(unittest.TestCase):
+    def test_shared_blockout_migration_reuses_only_the_selected_old_material(self):
+        suffix = '1234567890abcdef'
+        old = 'owner:staticMesh:arm:blockout:' + suffix + ':mi'
+        entry = {'kind':'material', 'key':'owner:blockout:' + suffix + ':mi', 'legacyBlockoutKey':old,
+                 'config':{'blockoutMaterial':{'color':[1,1,1]}}}
+        saved = {'kind':'material','config':{'blockoutMaterial':{'color':[1,1,1]}}}
+        self.assertTrue(module.legacy_blockout_key_matches(entry,old,saved))
+        self.assertFalse(module.legacy_blockout_key_matches(entry,old.replace(':arm:',':head:'),saved))
+        self.assertFalse(module.legacy_blockout_key_matches(entry,old.replace('owner:','other:'),saved))
+        self.assertFalse(module.legacy_blockout_key_matches({**entry,'config':{}},old,saved))
+
     def test_mesh_native_import_proof_includes_same_size_skin_weight_changes(self):
         import hashlib, json, tempfile
         with tempfile.TemporaryDirectory() as directory:
@@ -186,9 +197,12 @@ class SuitImportTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError,'同名骨骼父级冲突'):
                         module.validate_entry(entry)
                     self.assertFalse(entry['skeletonConflict']['confirmed'])
-                    entry['skeletonHierarchyApproval'] = entry['skeletonConflict']['token']
+                    self.assertEqual(entry['skeletonAddedBones'], ['helper_new'])
+                    first_token = entry['skeletonConflict']['token']
+                    entry['skeletonHierarchyApproval'] = first_token
                     module.validate_entry(entry)
                     self.assertTrue(entry['skeletonConflict']['confirmed'])
+                    self.assertEqual(entry['skeletonConflict']['token'], first_token)
                     self.assertEqual(entry['skeletonParentChanges'][0]['bone'],'helper')
                     self.assertEqual(entry['skeletonAddedBones'],['helper_new'])
                     self.assertEqual(entry['bones'], original)
@@ -216,7 +230,7 @@ class SuitImportTests(unittest.TestCase):
                     self.assertIn('FBX 分支（3 根）：ClothA、ClothB、ClothC', str(error.exception))
                     self.assertIn('继续会修改已有骨的连接位置', str(error.exception))
                     self.assertIn('其他使用它的角色可能受影响', str(error.exception))
-                    self.assertNotIn('skeletonAddedBones', entry)
+                    self.assertEqual(entry['skeletonAddedBones'], ['clothc'])
                     self.assertEqual(entry['bones'], source)
                     self.assertEqual(entry['targetBones'], old)
                     check.assert_not_called()
@@ -310,7 +324,7 @@ class SuitImportTests(unittest.TestCase):
         module.normalize_character_lod_policy({'suits': [{'entries': [entry]}]})
         self.assertEqual(entry['config'], {'lodPolicy': 'disabled-sk-lods-v1'})
 
-    def test_equal_or_heavier_automatic_lods_are_not_success(self):
+    def test_equal_or_heavier_automatic_lods_do_not_block_model_save(self):
         import copy
         entry = {'config': {'lodPolicy': 'lod1-reduction-v2', 'lodSources': [{'index': 1}]}}
         report = {'policy': 'lod1-reduction-v2', 'qualityVersion': 1, 'count': 6,
@@ -320,8 +334,8 @@ class SuitImportTests(unittest.TestCase):
         for triangles in (75, 100):
             broken = copy.deepcopy(report)
             broken['levels'][4]['triangles'] = triangles
-            with self.assertRaisesRegex(RuntimeError, '自动 LOD 没有继续减面：LOD3=75，LOD4='):
-                module.verify_lod_report(entry, broken)
+            module.verify_lod_report(entry, broken)
+            self.assertIn('LOD3=75', broken['reductionWarning'])
             broken['levels'][4]['source'] = 'existing'
             module.verify_lod_report(entry, broken)
 
@@ -398,6 +412,16 @@ class SuitImportTests(unittest.TestCase):
         module.normalize_monster_weapon_names({'suits':[{'entries':[entry]}]})
         module.preserve_existing_character_layout(entry, {'associationCanonicalPath':canonical, 'associationExistingPath':existing})
         self.assertEqual(entry['targetPath'], existing)
+
+    def test_explicit_owner_rename_overrides_old_association_without_reverting_layout(self):
+        entry = {'kind': 'texture', 'targetPath': '/Game/Characters/Monster/New/Textures/T_New_D',
+                 'familyCanonicalPath': '/Game/Characters/Monster/Old/Texture/T_Old_D',
+                 'ownerRename': {'revision': 'explicit', 'fromRoot': '/Game/Characters/Monster/Old', 'toRoot': '/Game/Characters/Monster/New'},
+                 'config': {'family': 'monster'}}
+        previous = {'associationCanonicalPath': entry['familyCanonicalPath'],
+                    'associationExistingPath': '/Game/Characters/Monster/Old/Textures/T_Old_D'}
+        module.preserve_existing_character_layout(entry, previous)
+        self.assertEqual(entry['targetPath'], '/Game/Characters/Monster/New/Textures/T_New_D')
 
     def test_family_folder_remap_does_not_rename_associated_texture(self):
         canonical='/Game/Characters/Monster/3_Elite/Giant/Mesh/Texture/T_Giant_01_head_01_D'
@@ -629,10 +653,36 @@ class SuitImportTests(unittest.TestCase):
         entry = {'materials': {'Body.003': 'body'}}
         self.assertEqual(module.mapped_slot_name('Body_003', entry), 'Body.003')
         self.assertEqual(module.mapped_slot_name('Other', entry), 'Other')
+        self.assertEqual(module.mapped_slot_name('mi_upbody', {'externalMaterials': {'MI_Upbody':'/Game/MI_Upbody'}}), 'MI_Upbody')
+        self.assertEqual(module.mapped_slot_name('BODY', {'materials': {'Body':'one','body':'two'}}), 'BODY')
+        self.assertEqual(module.mapped_slot_name('Fbx_Default_Material', {'externalMaterials': {'Fbx Default Material':'/Engine/EngineMaterials/DefaultMaterial'}}), 'Fbx Default Material')
+        self.assertEqual(module.mapped_slot_name('A_B', {'materials': {'A.B':'one','A B':'two'}}), 'A_B')
         ambiguous = {'materials': {'A.B_C': 'one', 'A_B.C': 'two'}}
         self.assertEqual(module.mapped_slot_name('A_B_C', ambiguous), 'A_B_C')
         entry['materials']['Body_003'] = 'exact'
         self.assertEqual(module.mapped_slot_name('Body_003', entry), 'Body_003')
+
+    def test_legacy_static_stage_key_requires_same_owner_part_path_and_blockout_evidence(self):
+        old_key = 'one:staticMesh:head'
+        saved = {'kind':'staticMesh', 'targetPath':'/Game/Test/SM_Head', 'config':{'materialMode':'blockout'}}
+        entry = {**saved, 'key':old_key + ':blockout'}
+        self.assertTrue(module.legacy_export_matches(entry, old_key, saved))
+        self.assertFalse(module.legacy_export_matches(entry, 'other:staticMesh:head', saved))
+        self.assertFalse(module.legacy_export_matches(entry, 'one:staticMesh:arm', saved))
+        self.assertFalse(module.legacy_export_matches(entry, old_key, {**saved,'targetPath':'/Game/Other/SM_Head'}))
+        self.assertFalse(module.legacy_export_matches(entry, old_key, {**saved,'config':{'materialMode':'formal'}}))
+        self.assertFalse(module.legacy_export_matches({**entry,'kind':'skeletalMesh'}, old_key, saved))
+        renamed = {**saved,'targetPath':'/Game/Test/SM_Head_Blockout','config':{}}
+        self.assertTrue(module.legacy_export_matches({**entry,'targetPath':renamed['targetPath']}, old_key, renamed))
+
+    def test_unused_static_slots_need_geometry_proof_and_keep_used_slots_strict(self):
+        slot = types.SimpleNamespace(material_slot_name='OldSlot')
+        with patch.object(module, 'slot_name', return_value='OldSlot'), patch.object(module.unreal, 'AssetHiveModelCatalogLibrary', types.SimpleNamespace(get_static_material_geometry=lambda obj:'{"CurrentSlot":"digest"}'), create=True):
+            self.assertTrue(module.unused_static_material_slot(object(), slot))
+            slot.material_slot_name = 'currentslot'
+            self.assertFalse(module.unused_static_material_slot(object(), slot))
+        with patch.object(module.unreal, 'AssetHiveModelCatalogLibrary', types.SimpleNamespace(get_static_material_geometry=lambda obj:'{}'), create=True):
+            self.assertFalse(module.unused_static_material_slot(object(), slot))
 
     def test_same_name_in_another_character_directory_is_not_a_legacy_owner(self):
         entry = {'key':'new:staticMesh:main','kind':'staticMesh','name':'SM_Main','targetPath':'/Game/Characters/NPC/A/SM_Main'}
@@ -803,13 +853,64 @@ class SuitImportTests(unittest.TestCase):
         self.assertTrue(module.weapon_material_entry(entry))
 
     def setUp(self):
+        native = patch.object(module, 'native_source_skeleton_bones', side_effect=lambda entry: entry.get('bones', []))
+        native.start()
+        self.addCleanup(native.stop)
         self.entry = {'key': 'owner:texture:head:D', 'name': 'T_Test_Head_D', 'kind': 'texture', 'targetPath': module.ROOT + 'Female_01/Mesh/Test/Textures/T_Test_Head_D', 'fingerprint': 'original'}
         self.job = {'suits': [{'assetId': 'owner', 'selectedSlot': '', 'entries': [self.entry]}]}
         self.records = {self.entry['key']: {**self.entry, 'assetId': 'owner', 'path': self.entry['targetPath']}}
 
-    def inspect(self, objects, owned=None):
-        with patch.object(module, 'read_registry', return_value=self.records), patch.object(module, 'load', side_effect=objects.get), patch.object(module, 'owned_objects', return_value=owned or {}), patch.object(module, 'validate_entry'):
+    def inspect(self, objects, owned=None, validate=None):
+        with patch.object(module, 'read_registry', return_value=self.records), patch.object(module, 'load', side_effect=objects.get), patch.object(module, 'owned_objects', return_value=owned or {}), patch.object(module, 'validate_entry', side_effect=validate):
             return module.inspect(self.job)
+
+    def test_unchanged_sk_in_a_package_never_checks_or_extends_the_public_skeleton(self):
+        import copy
+        rig_path = '/Game/Common/SKEL_Shared'
+        self.entry.update(kind='skeletalMesh', sourcePath=str(script), sourceHash='same-rig',
+                          skeletonPath=rig_path, materials={}, externalMaterials={}, config={},
+                          bones=[{'name': 'unrelated_desktop_bone', 'parent': 'root'}],
+                          skeletonAddedBones=['stale_bone'], skeletonImportRequired=True)
+        module.normalize_character_lod_policy(self.job)
+        self.records[self.entry['key']] = {**copy.deepcopy(self.entry), 'path': self.entry['targetPath']}
+        rig = Asset('rig', rig_path, {})
+        mesh = Asset(self.entry['key'], self.entry['targetPath'], self.records[self.entry['key']])
+        mesh.get_editor_property = lambda name: rig if name == 'skeleton' else []
+        with patch.object(module, 'native_source_skeleton_bones', side_effect=AssertionError('unrelated SK must not be parsed')) as parser:
+            result = self.inspect({self.entry['targetPath']: mesh, rig_path: rig}, validate=module.validate_entry)
+        row = result['entries'][0]
+        self.assertEqual(row['status'], 'ready', row)
+        self.assertEqual(row['action'], 'unchanged', row)
+        self.assertEqual(row['skeletonAddedBones'], [])
+        self.assertFalse(self.entry['skeletonImportRequired'])
+        parser.assert_not_called()
+
+    def test_resolving_unchanged_managed_rig_bindings_to_live_paths_is_not_an_update(self):
+        import copy
+        class Mesh(Asset):
+            pass
+        class Material(Asset):
+            pass
+        rig_path, material_path = '/Game/Common/SKEL', '/Game/Test/MI_Body'
+        self.entry.update(kind='skeletalMesh', sourcePath=str(script), sourceHash='same-rig', skeletonPath=rig_path,
+                          materials={'Body':'managed-material'}, externalMaterials={}, config={},
+                          materialHandoff={'version':2,'slots':['Body'],'sourceMaterialRoot':'/Game/Test/Material/Rig'})
+        module.normalize_character_lod_policy(self.job)
+        self.records[self.entry['key']] = {**copy.deepcopy(self.entry), 'path':self.entry['targetPath']}
+        self.records['managed-material'] = {'path':material_path}
+        rig = Asset('rig',rig_path,{})
+        material = Material('managed-material',material_path,{})
+        slot = types.SimpleNamespace(material_slot_name='Body',material_interface=material,get_editor_property=lambda name:'Body')
+        mesh = Mesh(self.entry['key'],self.entry['targetPath'],self.records[self.entry['key']])
+        mesh.get_editor_property = lambda name: rig if name=='skeleton' else [slot]
+        with patch.object(module.unreal,'SkeletalMesh',Mesh,create=True), \
+             patch.object(module.unreal,'StaticMesh',type('StaticMesh',(),{}),create=True), \
+             patch.object(module.unreal,'MaterialInterface',Material,create=True), \
+             patch.object(module.unreal,'MaterialInstanceConstant',Material,create=True), \
+             patch.object(module.EAL,'does_asset_exist',return_value=True,create=True):
+            result = self.inspect({self.entry['targetPath']:mesh,rig_path:rig,material_path:material},validate=module.validate_entry)
+        self.assertEqual(result['entries'][0]['action'],'unchanged',result)
+        self.assertEqual(result['entries'][0]['status'],'ready',result)
 
     def test_missing_is_not_unchanged_and_skip_does_not_recreate(self):
         result = self.inspect({})
