@@ -219,7 +219,7 @@ FString UAssetHiveModelCatalogLibrary::CompleteCharacterLods(UObject* Model, con
     for (int32 Index = 1; Index <= 4; ++Index) if (HasManual(Index)) {
         SourceStructures.Add(Index, DescribeLodStructure(Sk, Sm, Index));
         const FMeshDescription* Description = Sk ? Sk->GetMeshDescription(Index) : Sm->GetMeshDescription(Index);
-        if (Description) SourceHashes.Add(Index, TEXT("direct-v3:targets-40-15-10-2:") + FString::FromInt(Index) + TEXT(":") + FStaticMeshOperations::ComputeSHAHash(*Description, true).ToString());
+        if (Description) SourceHashes.Add(Index, TEXT("structure-v4:targets-40-15-10-2:") + FString::FromInt(Index) + TEXT(":") + FStaticMeshOperations::ComputeSHAHash(*Description, true).ToString());
     }
     // Targets are fractions of artist LOD1, even when a later manual LOD is
     // used as the reduction source. Never overwrite manually supplied levels.
@@ -230,7 +230,9 @@ FString UAssetHiveModelCatalogLibrary::CompleteCharacterLods(UObject* Model, con
     auto SourceKey = [](int32 Index) { return FString::Printf(TEXT("AssetHive.LodSource.%d"), Index); };
     auto QualityPasses = [&](int32 Index) {
         const auto* Structure = SourceStructures.Find(BaseIndex(Index));
-        return Structure && Triangles(Index) > 0 && Triangles(Index) <= Triangles(BaseIndex(Index));
+        return Structure && Triangles(Index) > 0 && Triangles(Index) <= Triangles(BaseIndex(Index))
+            && (!Sm || AssetHiveLodQuality::PreservesStructure(*Structure, DescribeLodStructure(Sk, Sm, Index),
+                AssetHiveLodQuality::BoundsTolerance(TargetRatio(Index, BaseIndex(Index)))));
     };
     const ITargetPlatform* Platform = GetTargetPlatformManagerRef().GetRunningTargetPlatform();
     for (int32 Index = 2; Index <= 5; ++Index) {
@@ -287,11 +289,20 @@ FString UAssetHiveModelCatalogLibrary::CompleteCharacterLods(UObject* Model, con
             Settings.BaseLODModel = Base;
             Settings.PercentTriangles = Ratio;
             Settings.WeldingThreshold = 0.f;
-            Sm->ClearMeshDescription(Index);
-            Sm->GetOutermost()->GetMetaData().RemoveValue(Sm, *GeneratedLodKey(Index));
-            // Reduce the full artist mesh directly; do not restore per-piece
-            // geometry when topology or silhouette differs at distant LODs.
-            // Engine-calculated screen sizes adapt to the resulting mesh bounds.
+            FMeshDescription Reduced;
+            if (!AssetHiveStaticLodReduction::Reduce(*Sm->GetMeshDescription(Base), Ratio, Reduced)) continue;
+            Sm->CreateMeshDescription(Index, Reduced);
+            Sm->CommitMeshDescription(Index);
+            Settings.BaseLODModel = Index;
+            Settings.PercentTriangles = 1.f;
+            Settings.PercentVertices = 1.f;
+            Sm->GetOutermost()->GetMetaData().SetValue(Sm, *GeneratedLodKey(Index), TEXT("2"));
+            // Old generated section mappings can survive a replaced LOD1.
+            // Rebuild them from the reduced description's actual slot names.
+            for (int32 Section = Sm->GetSectionInfoMap().GetSectionNumber(Index) - 1; Section >= 0; --Section)
+                Sm->GetSectionInfoMap().Remove(Index, Section);
+            for (int32 Section = Sm->GetOriginalSectionInfoMap().GetSectionNumber(Index) - 1; Section >= 0; --Section)
+                Sm->GetOriginalSectionInfoMap().Remove(Index, Section);
             Sm->SetAutoComputeLODScreenSize(true);
         }
         Model->GetOutermost()->GetMetaData().SetValue(Model, *SourceKey(Index), *SourceHashes.FindRef(Base));

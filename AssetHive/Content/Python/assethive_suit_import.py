@@ -145,6 +145,17 @@ def shared_weapon_matches(obj, entry, records, planned):
         return False
 
 
+def legacy_fbx_reimport_required(obj, entry):
+    """Old Interchange success receipts did not prove any mesh was imported."""
+    if not obj or entry.get('kind') != 'staticMesh' or not entry.get('sourcePath', '').lower().endswith('.fbx'):
+        return False
+    try:
+        data = obj.get_editor_property('asset_import_data')
+        return data and str(data.get_class().get_name()) == 'InterchangeAssetImportData'
+    except (AttributeError, RuntimeError):
+        return False
+
+
 def same_mesh_source(saved, entry):
     """Appearance and LOD changes do not require importing base geometry again."""
     if entry.get('kind') not in ('staticMesh', 'skeletalMesh'):
@@ -1403,6 +1414,9 @@ def inspect(job):
             row.update(status='blocked', message=str(error))
             if entry.get('skeletonConflict') and not entry['skeletonConflict']['confirmed']:
                 row['status'] = 'confirmation'
+        if row['status'] == 'ready' and not row.get('sharedMeshOwner') and legacy_fbx_reimport_required(obj, entry):
+            row.update(action='updatedRenamed' if row['action'] in ('renamed', 'updatedRenamed') else 'updated',
+                       repairImportSettings=True, message='将重新导入当前 FBX，修复旧导入记录与模型内容不一致。')
         if entry.get('associationMergePaths'):
             row['sharedMergePaths'] = entry['associationMergePaths']
             if row['action'] == 'unchanged':
@@ -1410,6 +1424,8 @@ def inspect(job):
         row['effectiveDependencies'] = list(entry.get('materials', entry.get('textures', {})).values())
         row['effectiveUnresolvedMaterials'] = entry.get('unresolvedMaterials', [])
         row['effectiveExternalMaterials'] = entry.get('externalMaterials', {})
+        if entry.get('kind') in ('staticMesh', 'skeletalMesh'):
+            row['sourceHash'] = entry.get('sourceHash', '')
         if entry.get('kind') == 'skeletalMesh':
             if entry.get('skeletonParentChanges') and row['action'] == 'unchanged':
                 row['action'] = 'updated'

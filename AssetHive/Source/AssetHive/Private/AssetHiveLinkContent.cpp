@@ -27,6 +27,7 @@
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "StaticMeshAttributes.h"
 #include "Misc/SecureHash.h"
+#include "Misc/ScopedCVar.h"
 
 // Per-slot geometry evidence is independent of FBX slot names and vertex order.
 // Missing evidence never authorizes borrowing another mesh's material.
@@ -145,7 +146,8 @@ void UAssetHiveModelCatalogLibrary::ReleaseLinkMeshSource(UObject* Model)
 
 bool UAssetHiveModelCatalogLibrary::ReimportLinkedModel(UObject* Model, const FString& SourcePath, UObject* ImportOptions)
 {
-    if (!Model || !FPaths::FileExists(SourcePath) || !ImportOptions) return false;
+    UFbxImportUI* Options = Cast<UFbxImportUI>(ImportOptions);
+    if (!Model || !FPaths::FileExists(SourcePath) || !Options) return false;
     UFactory* Factory = nullptr;
     FReimportHandler* Handler = nullptr;
     if (Cast<UStaticMesh>(Model))
@@ -167,9 +169,45 @@ bool UAssetHiveModelCatalogLibrary::ReimportLinkedModel(UObject* Model, const FS
     Task->Filename = SourcePath;
     Task->Options = ImportOptions;
     Factory->AssetImportTask = Task;
-    // Avoid UFbxFactory's fallback ValidateAllSourceFileAndReimport, which can
-    // open a desktop picker even when the original import task was automated.
-    return FReimportManager::Instance()->Reimport(Model, false, false, SourcePath, Handler, INDEX_NONE, false, true, false);
+    // Interchange may replace this specified factory and report success with
+    // no imported object when the new FBX has different node identifiers.
+    // Use the explicit FBX factory throughout this operation; restore the
+    // editor's preference when the scope ends.
+    FScopedCVar<int32> LegacyFbx(TEXT("Interchange.FeatureFlags.Import.FBX"), 0);
+    TArray<FString> Sources;
+    if (!Handler->CanReimport(Model, Sources)) return false;
+    // Convert old Interchange data using this job's explicit settings, never
+    // editor defaults (which may import only one node or create collision).
+    if (UStaticMesh* Mesh = Cast<UStaticMesh>(Model))
+    {
+        if (!Cast<UFbxStaticMeshImportData>(Mesh->GetAssetImportData()))
+        {
+            auto* Data = DuplicateObject<UFbxStaticMeshImportData>(Options->StaticMeshImportData, Mesh);
+            if (Mesh->GetAssetImportData()) Data->SourceData = Mesh->GetAssetImportData()->SourceData;
+            Mesh->SetAssetImportData(Data);
+        }
+    }
+    else if (USkeletalMesh* SkinnedMesh = Cast<USkeletalMesh>(Model))
+    {
+        if (!Cast<UFbxSkeletalMeshImportData>(SkinnedMesh->GetAssetImportData()))
+        {
+            auto* Data = DuplicateObject<UFbxSkeletalMeshImportData>(Options->SkeletalMeshImportData, SkinnedMesh);
+            if (SkinnedMesh->GetAssetImportData()) Data->SourceData = SkinnedMesh->GetAssetImportData()->SourceData;
+            SkinnedMesh->SetAssetImportData(Data);
+        }
+    }
+    FReimportManager::Instance()->OnPreReimport().Broadcast(Model);
+    Handler->SetReimportPaths(Model, { SourcePath });
+    const EReimportResult::Type Result = Handler->Reimport(Model);
+    FReimportManager::Instance()->OnPostReimport().Broadcast(Model, Result == EReimportResult::Succeeded);
+    if (Result != EReimportResult::Succeeded) return false;
+    FAssetCompilingManager::Get().FinishCompilationForObjects({Model});
+    const UAssetImportData* Data = Cast<UStaticMesh>(Model)
+        ? Cast<UStaticMesh>(Model)->GetAssetImportData() : Cast<USkeletalMesh>(Model)->GetAssetImportData();
+    // A successful handler must have consumed the requested file, not just
+    // changed a filename or returned a generic task-success flag.
+    return Data && Data->SourceData.SourceFiles.Num() > 0
+        && Data->SourceData.SourceFiles[0].FileHash == FMD5Hash::HashFile(*SourcePath);
 }
 
 FString UAssetHiveModelCatalogLibrary::GetLinkSkeletonBones(UObject* Object)

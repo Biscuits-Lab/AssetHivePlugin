@@ -53,6 +53,24 @@ class Asset:
 
 
 class SuitImportTests(unittest.TestCase):
+    def test_interchange_static_success_receipt_requires_verified_fbx_reimport(self):
+        self.entry.update(kind='staticMesh', sourcePath='new.fbx', sourceHash='changed', config={}, materials={}, externalMaterials={})
+        obj = Asset(self.entry['key'], self.entry['targetPath'], self.entry)
+        data = types.SimpleNamespace(get_class=lambda: types.SimpleNamespace(get_name=lambda: 'InterchangeAssetImportData'))
+        obj.get_editor_property = lambda prop: data if prop == 'asset_import_data' else []
+        row = self.inspect({obj.path: obj})['entries'][0]
+        self.assertEqual(row['action'], 'updated', row)
+        self.assertTrue(row['repairImportSettings'])
+        self.assertEqual(row['sourceHash'], 'changed')
+
+    def test_fbx_migration_does_not_reimport_unchanged_skeletal_or_native_mesh(self):
+        data = types.SimpleNamespace(get_class=lambda: types.SimpleNamespace(get_name=lambda: 'InterchangeAssetImportData'))
+        obj = types.SimpleNamespace(get_editor_property=lambda prop: data)
+        self.assertFalse(module.legacy_fbx_reimport_required(obj, {'kind':'skeletalMesh','sourcePath':'rig.fbx'}))
+        self.assertFalse(module.legacy_fbx_reimport_required(obj, {'kind':'staticMesh','sourcePath':'mesh.obj'}))
+        data.get_class = lambda: types.SimpleNamespace(get_name=lambda: 'FbxStaticMeshImportData')
+        self.assertFalse(module.legacy_fbx_reimport_required(obj, {'kind':'staticMesh','sourcePath':'mesh.fbx'}))
+
     def test_shared_blockout_migration_reuses_only_the_selected_old_material(self):
         suffix = '1234567890abcdef'
         old = 'owner:staticMesh:arm:blockout:' + suffix + ':mi'
