@@ -1142,6 +1142,10 @@ def associated_directory_is_local(canonical, existing):
     # siblings may follow a legacy directory only inside their own character.
     if not canonical.rsplit('/', 1)[-1].startswith(('MI_', 'M_')):
         return True
+    # An old formal-material link to a Blockout instance is not a directory
+    # migration. Otherwise every new formal sibling inherits /Blockout too.
+    if bool(re.search(r'/Blockout(?:/|$)', canonical, re.I)) != bool(re.search(r'/Blockout(?:/|$)', existing, re.I)):
+        return False
     root, separator, _ = canonical.partition('/Mesh/')
     if separator:
         # Hero outfits have an additional /Mesh/<outfit> layer.
@@ -1319,6 +1323,8 @@ def inspect(job):
             # Existence is independent of material/rig validation. A blocked
             # existing mesh must not be advertised as a new import.
             if obj:
+                if association_rules.legacy_static_stage_upgrade(entry, obj, association_api):
+                    row.update(legacyStageUpgrade=True, message='旧版 Blockout 模型将原位升级为正式资产。')
                 row.update(path=object_path(obj), action='updated')
                 preserve_existing_character_layout(entry, previous if previous.get('linkOnly') else receipt(obj, previous) or previous, object_path(obj))
                 row['targetPath'] = entry['targetPath']

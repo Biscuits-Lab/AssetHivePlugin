@@ -125,11 +125,27 @@ def material_slot_reference(entry, obj, entries, api):
     return False
 
 
+def legacy_static_stage_upgrade(entry, obj, api):
+    """Only the same pre-stage, canonical SM may advance to formal in place."""
+    if not obj or entry.get('kind') != 'staticMesh' or entry.get('config', {}).get('materialMode', 'formal') != 'formal':
+        return False
+    saved = api.receipt(obj)
+    key = str(entry.get('key') or '')
+    actual = api.object_path(obj).split('.', 1)[0]
+    target = str(entry.get('targetPath') or '').split('.', 1)[0]
+    return bool(key and ':blockout' not in key.casefold()
+                and saved.get('kind') == 'staticMesh' and saved.get('key') == key
+                and str(api.EAL.get_metadata_tag(obj, api.KEY) or '') == key
+                and saved.get('config', {}).get('materialMode') == 'blockout'
+                and not actual.casefold().endswith('_blockout')
+                and target.casefold() == actual.casefold())
+
+
 def material_stage_matches(entry, obj, api):
     if entry.get('kind') == 'staticMesh' and obj:
         saved = api.receipt(obj).get('config', {})
         actual = saved.get('materialMode') == 'blockout' or bool(re.search(r'_Blockout(?:\.|$)', api.object_path(obj), re.I))
-        return (entry.get('config', {}).get('materialMode') == 'blockout') == actual
+        return (entry.get('config', {}).get('materialMode') == 'blockout') == actual or legacy_static_stage_upgrade(entry, obj, api)
     if entry.get('kind') != 'material' or not obj:
         return True
     config = entry.get('config', {})

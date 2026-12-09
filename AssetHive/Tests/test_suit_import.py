@@ -53,6 +53,33 @@ class Asset:
 
 
 class SuitImportTests(unittest.TestCase):
+    def test_legacy_static_upgrade_is_an_explicit_update_and_repeated_formal_check_is_unchanged(self):
+        import copy
+        entry = {'key':'old:staticMesh:body','kind':'staticMesh','name':'SM_Old',
+                 'targetPath':'/Game/Characters/Monster/Test/Mesh/StaticMesh/SM_Old',
+                 'fingerprint':'formal','config':{'materialMode':'formal'},'materials':{},'externalMaterials':{}}
+        saved={**copy.deepcopy(entry),'fingerprint':'blockout','config':{'materialMode':'blockout'}}
+        obj=Asset(entry['key'],entry['targetPath'],saved)
+        obj.get_editor_property=lambda name: []
+        self.job={'suits':[{'assetId':'old','entries':[entry]}]}
+        self.records={entry['key']:{**saved,'path':obj.path}}
+        row=self.inspect({obj.path:obj})['entries'][0]
+        self.assertEqual(row['status'],'ready',row)
+        self.assertEqual(row['action'],'updated',row)
+        self.assertTrue(row['legacyStageUpgrade'])
+        obj=Asset(entry['key'],entry['targetPath'],entry)
+        obj.get_editor_property=lambda name: []
+        self.records={entry['key']:{**entry,'path':obj.path}}
+        row=self.inspect({obj.path:obj})['entries'][0]
+        self.assertEqual(row['action'],'unchanged',row)
+        self.assertNotIn('legacyStageUpgrade',row)
+
+    def test_formal_material_directory_never_inherits_legacy_blockout_link(self):
+        root='/Game/Characters/Monster/Normal/Example/Mesh/Material/'
+        self.assertFalse(module.associated_directory_is_local(root+'MI_Arm',root+'Blockout/MI_BO_Arm'))
+        self.assertFalse(module.associated_directory_is_local(root+'Blockout/MI_BO_Arm',root+'MI_Arm'))
+        self.assertTrue(module.associated_directory_is_local(root+'MI_Arm',root.replace('/Material/','/Materials/')+'MI_Arm'))
+
     def test_interchange_static_success_receipt_requires_verified_fbx_reimport(self):
         self.entry.update(kind='staticMesh', sourcePath='new.fbx', sourceHash='changed', config={}, materials={}, externalMaterials={})
         obj = Asset(self.entry['key'], self.entry['targetPath'], self.entry)

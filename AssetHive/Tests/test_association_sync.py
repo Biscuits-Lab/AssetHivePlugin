@@ -11,6 +11,36 @@ spec.loader.exec_module(module)
 
 
 class AssociationSyncTests(unittest.TestCase):
+    def test_only_same_owned_legacy_unpartitioned_static_can_upgrade_to_formal(self):
+        for family in ('suit', 'face', 'hair', 'monster', 'npc', 'weapon', 'gameplayItem'):
+            for part in ('body', 'weapon'):
+                key = family + ':staticMesh:' + part
+                target = '/Game/Test/SM_' + family + '_' + part
+                entry = {'key':key, 'kind':'staticMesh', 'targetPath':target, 'config':{'materialMode':'formal'}}
+                saved = {**entry, 'config':{'materialMode':'blockout'}}
+                obj = types.SimpleNamespace(owner=key, path=target, saved=saved)
+                api = types.SimpleNamespace(KEY='key', EAL=types.SimpleNamespace(get_metadata_tag=lambda obj,key:obj.owner),
+                    object_path=lambda obj:obj.path, receipt=lambda obj:obj.saved)
+                with self.subTest(family=family, part=part):
+                    self.assertTrue(module.legacy_static_stage_upgrade(entry,obj,api))
+                    self.assertTrue(module.legacy_static_stage_upgrade({**entry,'config':{}},obj,api))
+                    self.assertTrue(module.material_stage_matches(entry,obj,api))
+                    for owner in ('', 'foreign:staticMesh:'+part, key+':blockout'):
+                        obj.owner=owner
+                        self.assertFalse(module.material_stage_matches(entry,obj,api))
+                    obj.owner=key
+                    for bad in ({**entry,'key':key+':blockout'}, {**entry,'targetPath':target+'_Other'},
+                                {**entry,'kind':'skeletalMesh'}, {**entry,'config':{'materialMode':'blockout'}}):
+                        self.assertFalse(module.legacy_static_stage_upgrade(bad,obj,api))
+                    obj.path=target+'_Blockout'
+                    self.assertFalse(module.material_stage_matches({**entry,'targetPath':obj.path},obj,api))
+                    obj.path=target
+                    for stamp in ({}, {**saved,'key':'other'}, {**saved,'kind':'material'}):
+                        obj.saved=stamp
+                        self.assertFalse(module.legacy_static_stage_upgrade(entry,obj,api))
+                    obj.saved={**saved,'config':{'materialMode':'formal'}}
+                    self.assertFalse(module.material_stage_matches({**entry,'config':{'materialMode':'blockout'}},obj,api))
+
     def test_formal_and_blockout_static_meshes_with_the_same_base_name_remain_separate(self):
         formal = self.weapon_entry('SM_WP_Test_Beast_02_Bow')
         blockout = dict(formal, key='two:bow:blockout', name=formal['name']+'_Blockout', config={'materialMode':'blockout'})
