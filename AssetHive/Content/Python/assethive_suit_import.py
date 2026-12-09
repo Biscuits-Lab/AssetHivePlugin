@@ -1272,13 +1272,14 @@ def inspect(job):
         try:
             previous = records.get(entry['key'], {})
             matches = located.get(entry['key'], [])
-            if len(matches) > 1:
-                selected = confirmed_identity_target(entry, previous)
-                if selected:
-                    matches = [selected]
-                else:
-                    row['identityCandidates'] = sorted({object_path(obj) for obj in matches if obj})
-                    raise RuntimeError('多个 UE 对象具有相同来源身份，请先明确目标：' + '、'.join(row['identityCandidates']))
+            # A location-only link intentionally does not stamp its UObject.
+            # Even one indexed copy must not replace that confirmed destination.
+            selected = confirmed_identity_target(entry, previous)
+            if selected:
+                matches = [selected]
+            elif len(matches) > 1:
+                row['identityCandidates'] = sorted({object_path(obj) for obj in matches if obj})
+                raise RuntimeError('多个 UE 对象具有相同来源身份，请先明确目标：' + '、'.join(row['identityCandidates']))
             target_obj = load(entry['targetPath'])
             previous_name_obj = load(entry.get('weaponPreviousPath'))
             if previous_name_obj and target_obj and previous_name_obj != target_obj:

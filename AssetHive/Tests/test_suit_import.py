@@ -1013,6 +1013,53 @@ class SuitImportTests(unittest.TestCase):
         self.assertEqual(result['entries'][0]['action'],'unchanged')
         self.assertEqual(result['entries'][0]['targetPath'],inherited)
 
+    def test_confirmed_location_is_authoritative_for_every_character_resource(self):
+        import copy
+        families = ['suit', 'face', 'hair', 'monster', 'npc', 'weapon', 'item']
+        kinds = ['texture', 'material', 'staticMesh', 'skeletalMesh']
+        for family in families:
+            for kind in kinds + (['groom'] if family == 'hair' else []):
+                for count in (0, 1, 2):
+                    with self.subTest(family=family, kind=kind, indexedCopies=count):
+                        key = family + ':' + kind + ':main'
+                        entry = {'key':key, 'kind':kind, 'name':'AnyResource', 'targetPath':module.ROOT + family + '/Canonical/AnyResource',
+                                 'fingerprint':'old', 'config':{'family':family}, 'materials':{}, 'textures':{}, 'externalMaterials':{}, 'skeletonPath':'', 'skeletonPath':''}
+                        original = Asset('', module.ROOT + family + '/Legacy/AnyResource', {})
+                        original.get_editor_property = lambda name: []
+                        copies = [Asset(key, module.ROOT + family + '/Copy' + str(i) + '/AnyResource', entry) for i in range(count)]
+                        for obj in copies: obj.get_editor_property = lambda name: []
+                        self.records = {key:{**copy.deepcopy(entry), 'path':original.path, 'associationExistingPath':original.path,
+                                             'associationCanonicalPath':entry['targetPath'], 'linkRevision':'verified', 'linkOnly':True, 'pathOnly':True}}
+                        self.job = {'suits':[{'assetId':family, 'entries':[copy.deepcopy(entry)]}]}
+                        objects = {obj.path:obj for obj in [original] + copies}
+                        tags = [copy.deepcopy(obj.tags) for obj in copies]
+                        with patch.object(module, 'material_parameters', return_value={}), patch.object(module, 'current_material_values', return_value={}):
+                            row = self.inspect(objects, {key:copies})['entries'][0]
+                        self.assertEqual(row['status'], 'ready', row)
+                        self.assertEqual(row['path'], original.path)
+                        self.assertEqual(row['targetPath'], original.path)
+                        self.assertEqual([obj.tags for obj in copies], tags)
+
+    def test_project_links_resolve_copies_in_a_fresh_workspace_without_saved_cache(self):
+        import json, tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            path = root / 'Config/AssetHive/Links.json'
+            path.parent.mkdir(parents=True)
+            original = Asset('', '/Game/Legacy/Linked.Linked', {})
+            duplicate = Asset(self.entry['key'], '/Game/Copy/Linked.Linked', self.entry)
+            linked = {**self.entry, 'path':original.path, 'targetPath':original.path.split('.')[0],
+                      'associationExistingPath':original.path, 'associationCanonicalPath':self.entry['targetPath'],
+                      'linkRevision':'project-confirmed', 'linkOnly':True, 'pathOnly':True}
+            path.write_text(json.dumps({self.entry['key']:linked}), encoding='utf8')
+            with patch.object(module, 'registry_path', return_value=str(root / 'Saved/AssetHive/SuitImports.json')), \
+                 patch.object(module.unreal, 'Paths', types.SimpleNamespace(project_dir=lambda:directory), create=True):
+                self.records = module.read_registry()
+                row = self.inspect({original.path:original, duplicate.path:duplicate}, {self.entry['key']:[duplicate]})['entries'][0]
+            self.assertEqual(row['status'], 'ready', row)
+            self.assertEqual(row['path'], original.path)
+            self.assertFalse((root / 'Saved').exists())
+
     def test_confirmed_location_link_resolves_copies_without_changing_them(self):
         original = Asset(self.entry['key'], '/Game/Legacy/T_Test.T_Test', self.entry)
         duplicate = Asset(self.entry['key'], '/Game/Copy/T_Test.T_Test', self.entry)

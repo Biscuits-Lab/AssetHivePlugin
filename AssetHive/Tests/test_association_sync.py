@@ -42,7 +42,7 @@ class AssociationSyncTests(unittest.TestCase):
         self.assertEqual(module.identity('T_M01_Medium005_M01_Medium005_Example_Head_D'), module.identity('T_M01_Medium005_Example_Head_D'))
         self.assertNotEqual(module.identity('T_M01_Medium005_M01_Medium006_Example_Head_D'), module.identity('T_M01_Medium005_Example_Head_D'))
         self.assertNotEqual(module.identity('T_Example_01_D'), module.identity('T_Example_02_D'))
-    def prepare(self, entries, objects, records=None, path_only=False, search_path=''):
+    def prepare(self, entries, objects, records=None, path_only=False, search_path='', confirmed=None):
         rows = [types.SimpleNamespace(asset_class_path=types.SimpleNamespace(asset_name=obj.get_class().get_name()),
                                       asset_name=path.rsplit('/', 1)[-1], package_name=path,
                                       get_tag_value=lambda key, obj=obj: obj.owner) for path, obj in objects.items()]
@@ -51,6 +51,7 @@ class AssociationSyncTests(unittest.TestCase):
                                     EAL=types.SimpleNamespace(get_metadata_tag=lambda obj, key: obj.owner),
                                     legacy_blockout_key_matches=lambda *args: False, receipt=lambda obj: {}, object_path=lambda obj: obj.get_path_name() if hasattr(obj, 'get_path_name') else next(path for path, value in objects.items() if value is obj),
                                     imported_source_matches=lambda obj, entry, receipt: bool(entry.get('sourceHash') and entry['sourceHash'] == getattr(obj, 'source_hash', None)))
+        api.confirmed_identity_target = lambda entry, previous: confirmed
         job = {'associationSync': True, 'pathOnly': path_only, 'associationSearchPath': search_path, 'suits': [{'entries': entries}]}
         module.prepare(job, api)
         return job
@@ -164,6 +165,26 @@ class AssociationSyncTests(unittest.TestCase):
         self.assertNotIn('associationError',entry)
         self.assertEqual(set(entry['associationReferencePaths']),{old,other})
         self.assertEqual(entry['associationMergePaths'],[])
+
+    def test_manage_resources_keeps_confirmed_location_with_tagged_copies(self):
+        for owner in ('', 'one:D'):
+            entry = self.entry()
+            old = '/Game/Original/T_Current_D'
+            selected, duplicate = self.obj(owner), self.obj('one:D')
+            self.prepare([entry], {old:selected, '/Game/Copy/T_Copy_D':duplicate},
+                         {'one:D':{'path':old}}, path_only=True, confirmed=selected)
+            self.assertNotIn('associationError', entry)
+            self.assertEqual(entry['associationExistingPath'], old)
+            self.assertEqual(entry['associationMergePaths'], [])
+
+    def test_explicit_search_folder_does_not_select_a_confirmation_outside_scope(self):
+        entry = self.entry()
+        old, new = '/Game/Original/T_Current_D', '/Game/Copy/T_Current_D'
+        selected, candidate = self.obj('one:D'), self.obj('one:D')
+        self.prepare([entry], {old:selected, new:candidate}, {'one:D':{'path':old}},
+                     path_only=True, search_path='/Game/Copy', confirmed=selected)
+        self.assertNotIn('associationError', entry)
+        self.assertEqual(entry['associationExistingPath'], new)
 
     def test_registered_identity_wins_over_unrelated_same_name(self):
         entry = self.entry()

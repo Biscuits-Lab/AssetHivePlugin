@@ -63,8 +63,21 @@ def apply(job):
         old = records.get(row['key'], {})
         if old and api.same_ue_package(old.get('path'), row['path']):
             references = sorted(set(old.get('associationReferencePaths', [])) | set(row.get('referencePaths', [])))
-            if references != sorted(old.get('associationReferencePaths', [])):
-                links[row['key']] = {**old, 'associationReferencePaths': references, 'linkRevision': uuid.uuid4().hex}
+            linked = links.get(row['key'], {})
+            confirmed = (linked.get('key') == row['key'] and linked.get('kind') == row['kind']
+                         and linked.get('linkRevision')
+                         and api.same_ue_package(linked.get('path'), row['path'])
+                         and api.same_ue_package(linked.get('associationExistingPath'), row['path'])
+                         and api.same_ue_package(linked.get('associationCanonicalPath'), row['canonicalPath']))
+            if not confirmed or references != sorted(linked.get('associationReferencePaths', [])):
+                # A local send receipt is not a project-shared location choice.
+                # Persist this confirmation while preserving the actual baseline.
+                links[row['key']] = {**old, 'key': row['key'], 'kind': row['kind'], 'assetId': row['assetId'],
+                                     'path': row['path'], 'targetPath': row['path'].split('.', 1)[0],
+                                     'associationExistingPath': row['path'].split('.', 1)[0],
+                                     'associationCanonicalPath': row['canonicalPath'],
+                                     'linkOnly': True, 'pathOnly': True,
+                                     'associationReferencePaths': references, 'linkRevision': uuid.uuid4().hex}
                 changed = True
             row.update(status='unchanged', action='unchanged', message='已关联此 UE 位置，资源内容未修改。')
             continue

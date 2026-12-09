@@ -1,0 +1,31 @@
+name: Character resource regressions
+
+on:
+  push:
+    paths:
+      - 'AssetHive/Content/Python/**'
+      - 'AssetHive/Source/**'
+      - 'AssetHive/Tests/**'
+      - '.github/workflows/character-regressions.yml'
+  pull_request:
+    paths:
+      - 'AssetHive/Content/Python/**'
+      - 'AssetHive/Source/**'
+      - 'AssetHive/Tests/**'
+      - '.github/workflows/character-regressions.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  character-resources:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Run character import, association, and shared-resource regressions
+        run: python -m unittest discover -s AssetHive/Tests -v

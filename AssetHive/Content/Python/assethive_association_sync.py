@@ -218,6 +218,12 @@ def prepare(job, api):
                 authoritative.add(known.split('.', 1)[0])
             authoritative = resolved_packages(authoritative, api)
             shared_paths = resolved_packages(shared_paths, api)
+            # Manage UE resources and normal sends honor the same confirmed
+            # location. A copied metadata tag does not invalidate that choice.
+            resolve_confirmed = getattr(api, 'confirmed_identity_target', None)
+            confirmed = resolve_confirmed(entry, records.get(entry['key'], {})) if resolve_confirmed else None
+            if confirmed and in_scope(api.object_path(confirmed)):
+                authoritative = {api.object_path(confirmed).split('.', 1)[0]}
             if len(authoritative) > 1 and not shared_keys:
                 raise RuntimeError('同一资产存在多个已关联对象，请联系 TA 核对重复记录')
             names = [entry['name'], os.path.basename(entry.get('sourcePath', '')), *entry.get('associationNames', [])]

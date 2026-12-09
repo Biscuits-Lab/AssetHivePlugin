@@ -46,7 +46,23 @@ class PathAssociationTests(unittest.TestCase):
     def test_existing_baseline_is_preserved_without_rewrite(self):
         self.records={'asset:mesh':{'path':'/Game/Legacy/Test.Test','sourceHash':'old'}}
         checked=self.module.inspect(self.job());self.assertIn('版本不同',checked['entries'][0]['message'])
-        result=self.module.apply({'inspectToken':checked['inspectToken']});self.assertEqual(result['entries'][0]['status'],'unchanged');self.assertEqual(self.writes,[])
+        result=self.module.apply({'inspectToken':checked['inspectToken']})
+        self.assertEqual(result['entries'][0]['status'],'unchanged')
+        saved=self.writes[0]['asset:mesh']
+        self.assertEqual(saved['sourceHash'],'old')
+        self.assertEqual(saved['key'],'asset:mesh')
+        self.assertEqual(saved['kind'],'staticMesh')
+        self.assertEqual(saved['associationExistingPath'],'/Game/Legacy/Test')
+        self.assertEqual(saved['associationCanonicalPath'],'/Game/New/Test')
+        self.assertTrue(saved['linkRevision'])
+        self.assertNotIn('fingerprint',saved)
+        self.links=self.writes[0]
+        self.records=self.links
+        self.writes.clear()
+        checked=self.module.inspect(self.job())
+        self.module.apply({'inspectToken':checked['inspectToken']})
+        self.assertEqual(self.writes,[])  # A confirmed repeat does not churn revisions.
+
 
     def test_repeat_association_retains_newly_proven_shared_locations(self):
         self.records={'asset:mesh':{'path':'/Game/Legacy/Test.Test','sourceHash':'old','associationReferencePaths':['/Game/Legacy/Test']}}
