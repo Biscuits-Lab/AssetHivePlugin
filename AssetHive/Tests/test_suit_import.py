@@ -1013,6 +1013,60 @@ class SuitImportTests(unittest.TestCase):
         self.assertEqual(result['entries'][0]['action'],'unchanged')
         self.assertEqual(result['entries'][0]['targetPath'],inherited)
 
+    def test_confirmed_location_link_resolves_copies_without_changing_them(self):
+        original = Asset(self.entry['key'], '/Game/Legacy/T_Test.T_Test', self.entry)
+        duplicate = Asset(self.entry['key'], '/Game/Copy/T_Test.T_Test', self.entry)
+        before = dict(duplicate.tags)
+        self.records[self.entry['key']].update(path=original.path, associationExistingPath=original.path,
+            associationCanonicalPath=self.entry['targetPath'], linkRevision='confirmed', linkOnly=True)
+        row = self.inspect({original.path: original, duplicate.path: duplicate}, {self.entry['key']: [duplicate, original]})['entries'][0]
+        self.assertEqual(row['status'], 'ready', row)
+        self.assertEqual(row['path'], original.path)
+        self.assertEqual(duplicate.tags, before)
+
+    def test_consumed_location_link_keeps_resolving_on_repeat_send(self):
+        original = Asset(self.entry['key'], self.entry['targetPath'], self.entry)
+        duplicate = Asset(self.entry['key'], '/Game/Copy/T_Test.T_Test', self.entry)
+        self.records[self.entry['key']].update(associationExistingPath=original.path,
+            associationCanonicalPath=self.entry['targetPath'], linkRevision='already-consumed')
+        row = self.inspect({original.path: original}, {self.entry['key']: [original, duplicate]})['entries'][0]
+        self.assertEqual(row['status'], 'ready', row)
+        self.assertEqual(row['action'], 'unchanged', row)
+
+    def test_missing_or_reassigned_link_cannot_choose_another_duplicate(self):
+        linked = '/Game/Legacy/T_Test.T_Test'
+        original = Asset(self.entry['key'], self.entry['targetPath'], self.entry)
+        duplicate = Asset(self.entry['key'], '/Game/Copy/T_Test.T_Test', self.entry)
+        self.records[self.entry['key']].update(path=linked, associationExistingPath=linked,
+            associationCanonicalPath=self.entry['targetPath'], linkRevision='confirmed', linkOnly=True)
+        for foreign in (None, Asset('someone-else', linked, {})):
+            row = self.inspect({linked: foreign}, {self.entry['key']: [original, duplicate]})['entries'][0]
+            self.assertEqual(row['status'], 'blocked', row)
+            self.assertEqual(set(row['identityCandidates']), {original.path, duplicate.path})
+            self.assertIn(duplicate.path, row['message'])
+
+    def test_ordinary_receipt_or_unconfirmed_link_does_not_choose_duplicate(self):
+        original = Asset(self.entry['key'], self.entry['targetPath'], self.entry)
+        duplicate = Asset(self.entry['key'], '/Game/Copy/T_Test.T_Test', self.entry)
+        self.records[self.entry['key']].update(associationExistingPath=original.path,
+            associationCanonicalPath=self.entry['targetPath'])
+        row = self.inspect({original.path: original}, {self.entry['key']: [original, duplicate]})['entries'][0]
+        self.assertEqual(row['status'], 'blocked', row)
+
+    def test_registry_duplicate_rows_redirectors_and_stale_tags_are_not_objects(self):
+        original = Asset(self.entry['key'], self.entry['targetPath'], self.entry)
+        alias = Asset(self.entry['key'], original.path.upper(), self.entry)
+        distinct = Asset(self.entry['key'], '/Game/Copy/T_Test.T_Test', self.entry)
+        def data(obj, redirect=False):
+            return types.SimpleNamespace(get_tag_value=lambda _: self.entry['key'], get_asset=lambda: obj,
+                                         is_redirector=lambda: redirect)
+        rows = [data(original), data(alias), data(None), data(Asset('changed', '/Game/Stale', {})),
+                data(distinct, True), data(distinct)]
+        registry = types.SimpleNamespace(get_assets_by_path=lambda *a, **kw: rows)
+        helper = types.SimpleNamespace(get_asset_registry=lambda: registry)
+        with patch.object(module.unreal, 'AssetRegistryHelpers', helper, create=True):
+            self.assertEqual(module.owned_objects([self.entry['key']])[self.entry['key']], [original, distinct])
+
     def test_duplicate_identity_and_destination_collision_are_blocked(self):
         original = Asset(self.entry['key'], self.entry['targetPath'], self.entry)
         duplicate = Asset(self.entry['key'], '/Game/Test/Copy.Copy', self.entry)

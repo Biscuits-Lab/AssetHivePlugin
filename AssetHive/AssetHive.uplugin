@@ -1,7 +1,7 @@
 {
   "FileVersion": 3,
-  "Version": 23,
-  "VersionName": "1.2.19",
+  "Version": 24,
+  "VersionName": "1.2.20",
   "FriendlyName": "AssetHive",
   "Description": "AssetHive live import over local TCP, with configurable project import root",
   "Category": "Importers",

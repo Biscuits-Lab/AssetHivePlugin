@@ -427,9 +427,37 @@ def owned_objects(keys):
     registry = unreal.AssetRegistryHelpers.get_asset_registry()
     for data in registry.get_assets_by_path('/Game', recursive=True):
         key = str(data.get_tag_value(KEY) or '')
-        if key in result:
-            result[key].append(data.get_asset())
+        if key in result and not data.is_redirector():
+            obj = data.get_asset()
+            # Registry tags may lag a move/delete/ownership change. Only live
+            # objects with the requested identity count, once per UE package.
+            if obj and str(EAL.get_metadata_tag(obj, KEY) or '') == key:
+                if not any(same_ue_package(object_path(obj), object_path(other)) for other in result[key]):
+                    result[key].append(obj)
     return result
+
+
+def confirmed_identity_target(entry, previous):
+    """A verified location link remains authoritative when a copy keeps its tag.
+
+    An ordinary last-send path is not an explicit choice between duplicates.
+    Never delete, retag, merge, or update the other copies here.
+    """
+    if (previous.get('key') != entry['key'] or previous.get('kind') != entry['kind']
+            or not previous.get('linkRevision') or not previous.get('associationCanonicalPath')
+            or not previous.get('associationExistingPath')
+            or not same_ue_package(previous.get('path'), previous['associationExistingPath'])):
+        return None
+    if not entry.get('ownerRename') and not any(same_ue_package(entry.get('targetPath'), previous[field])
+            for field in ('associationCanonicalPath', 'associationExistingPath')):
+        return None
+    selected = load(previous['associationExistingPath'])
+    if not selected:
+        return None
+    owner = str(EAL.get_metadata_tag(selected, KEY) or '')
+    if owner != entry['key'] and not (not owner and previous.get('linkOnly')):
+        return None
+    return selected
 
 
 def material_parameters(parent, entry=None):
@@ -1245,7 +1273,12 @@ def inspect(job):
             previous = records.get(entry['key'], {})
             matches = located.get(entry['key'], [])
             if len(matches) > 1:
-                raise RuntimeError('多个 UE 对象具有相同来源身份，请先明确目标')
+                selected = confirmed_identity_target(entry, previous)
+                if selected:
+                    matches = [selected]
+                else:
+                    row['identityCandidates'] = sorted({object_path(obj) for obj in matches if obj})
+                    raise RuntimeError('多个 UE 对象具有相同来源身份，请先明确目标：' + '、'.join(row['identityCandidates']))
             target_obj = load(entry['targetPath'])
             previous_name_obj = load(entry.get('weaponPreviousPath'))
             if previous_name_obj and target_obj and previous_name_obj != target_obj:
