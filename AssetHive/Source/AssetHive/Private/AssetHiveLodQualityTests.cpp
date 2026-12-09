@@ -2,6 +2,7 @@
 #include "Misc/AutomationTest.h"
 #include "AssetHiveLodQuality.h"
 #include "AssetHiveStaticLodReduction.h"
+#include "AssetHiveLodSections.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetHiveLodStructureTest, "AssetHive.LOD.StructureProtection", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -112,6 +113,53 @@ bool FAssetHiveComponentReductionTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("Large surface loses triangles"), Reduced.Triangles().Num()<Mesh.Triangles().Num());
     TestTrue(TEXT("Both components and chain hole survive"), AssetHiveLodQuality::PreservesStructure(AssetHiveStaticLodReduction::Describe(Mesh),AssetHiveStaticLodReduction::Describe(Reduced)));
     TestEqual(TEXT("Both UV channels survive assembly"), FStaticMeshConstAttributes(Reduced).GetVertexInstanceUVs().GetNumChannels(),2);
+    return true;
+}
+#endif
+
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetHiveLodMaterialTest, "AssetHive.LOD.ReorderedMaterialSections", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FAssetHiveLodMaterialTest::RunTest(const FString& Parameters)
+{
+    UStaticMesh* Mesh = NewObject<UStaticMesh>(GetTransientPackage());
+    Mesh->SetNumSourceModels(2);
+    for (const TCHAR* Name : {TEXT("Top"), TEXT("Skirt"), TEXT("Override")})
+        Mesh->GetStaticMaterials().Add(FStaticMaterial(nullptr, FName(Name), FName(Name)));
+    auto Description = [](TArray<FName> Names) {
+        FMeshDescription D; FStaticMeshAttributes A(D); A.Register();
+        for (FName Name : Names) {
+            const auto Group = D.CreatePolygonGroup(); A.GetPolygonGroupMaterialSlotNames()[Group] = Name;
+            TArray<FVertexInstanceID> Corners;
+            for (int32 I = 0; I < 3; ++I) {
+                const auto V = D.CreateVertex(); A.GetVertexPositions()[V] = FVector3f(I%2, I/2, Group.GetValue());
+                Corners.Add(D.CreateVertexInstance(V));
+            }
+            D.CreatePolygon(Group, Corners);
+        }
+        return D;
+    };
+    // Artist LOD1 reverses LOD0 order and has an intentional skirt override.
+    Mesh->CreateMeshDescription(1, Description({TEXT("Skirt"), TEXT("Top")}));
+    FMeshSectionInfo Skirt(2); Skirt.bCastShadow = false;
+    Mesh->GetSectionInfoMap().Set(1, 0, Skirt);
+    Mesh->GetOriginalSectionInfoMap().Set(1, 0, FMeshSectionInfo(1));
+    Mesh->GetSectionInfoMap().Set(1, 1, FMeshSectionInfo(0));
+    Mesh->GetOriginalSectionInfoMap().Set(1, 1, FMeshSectionInfo(0));
+    Mesh->AddSourceModel();
+    auto Generated = Description({TEXT("Top"), TEXT("Skirt")});
+    Mesh->CreateMeshDescription(2, Generated);
+    Mesh->GetSectionInfoMap().Set(2, 0, FMeshSectionInfo(1));
+    Mesh->GetSectionInfoMap().Set(2, 1, FMeshSectionInfo(0));
+    TestFalse(TEXT("Old valid-geometry LOD with wrong materials is stale"), AssetHiveLodSections::Matches(*Mesh, 1, 2));
+    TestTrue(TEXT("Generated sections can follow their named source groups"), AssetHiveLodSections::Apply(*Mesh, 1, 2, Generated));
+    TestEqual(TEXT("Top follows Top despite changing section ordinal"), Mesh->GetSectionInfoMap().Get(2, 0).MaterialIndex, 0);
+    TestEqual(TEXT("Skirt keeps its actual artist override"), Mesh->GetSectionInfoMap().Get(2, 1).MaterialIndex, 2);
+    TestFalse(TEXT("Section shadow setting follows its material group"), Mesh->GetSectionInfoMap().Get(2, 1).bCastShadow);
+    TestEqual(TEXT("Original skirt binding remains distinct"), Mesh->GetOriginalSectionInfoMap().Get(2, 1).MaterialIndex, 1);
+    TestTrue(TEXT("Repaired cached LOD is recognized"), AssetHiveLodSections::Matches(*Mesh, 1, 2));
+    TestFalse(TEXT("Unknown group cannot fall back to ordinal zero"), AssetHiveLodSections::Apply(*Mesh, 1, 2, Description({TEXT("Unknown")})));
+    TestTrue(TEXT("Failed resolution preserves the previous bindings"), AssetHiveLodSections::Matches(*Mesh, 1, 2));
+    TestEqual(TEXT("No mutation of the global slot array"), Mesh->GetStaticMaterials().Num(), 3);
     return true;
 }
 #endif

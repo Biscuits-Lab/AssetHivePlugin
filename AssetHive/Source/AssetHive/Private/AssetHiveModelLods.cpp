@@ -12,6 +12,7 @@
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "AssetHiveLodQuality.h"
 #include "AssetHiveStaticLodReduction.h"
+#include "AssetHiveLodSections.h"
 #include "UObject/Package.h"
 #include "UObject/MetaData.h"
 
@@ -231,8 +232,9 @@ FString UAssetHiveModelCatalogLibrary::CompleteCharacterLods(UObject* Model, con
     auto QualityPasses = [&](int32 Index) {
         const auto* Structure = SourceStructures.Find(BaseIndex(Index));
         return Structure && Triangles(Index) > 0 && Triangles(Index) <= Triangles(BaseIndex(Index))
-            && (!Sm || AssetHiveLodQuality::PreservesStructure(*Structure, DescribeLodStructure(Sk, Sm, Index),
-                AssetHiveLodQuality::BoundsTolerance(TargetRatio(Index, BaseIndex(Index)))));
+            && (!Sm || (AssetHiveLodSections::Matches(*Sm, BaseIndex(Index), Index)
+                && AssetHiveLodQuality::PreservesStructure(*Structure, DescribeLodStructure(Sk, Sm, Index),
+                    AssetHiveLodQuality::BoundsTolerance(TargetRatio(Index, BaseIndex(Index))))));
     };
     const ITargetPlatform* Platform = GetTargetPlatformManagerRef().GetRunningTargetPlatform();
     for (int32 Index = 2; Index <= 5; ++Index) {
@@ -290,19 +292,14 @@ FString UAssetHiveModelCatalogLibrary::CompleteCharacterLods(UObject* Model, con
             Settings.PercentTriangles = Ratio;
             Settings.WeldingThreshold = 0.f;
             FMeshDescription Reduced;
-            if (!AssetHiveStaticLodReduction::Reduce(*Sm->GetMeshDescription(Base), Ratio, Reduced)) continue;
+            if (!AssetHiveStaticLodReduction::Reduce(*Sm->GetMeshDescription(Base), Ratio, Reduced)
+                || !AssetHiveLodSections::Apply(*Sm, Base, Index, Reduced)) continue;
             Sm->CreateMeshDescription(Index, Reduced);
             Sm->CommitMeshDescription(Index);
             Settings.BaseLODModel = Index;
             Settings.PercentTriangles = 1.f;
             Settings.PercentVertices = 1.f;
             Sm->GetOutermost()->GetMetaData().SetValue(Sm, *GeneratedLodKey(Index), TEXT("2"));
-            // Old generated section mappings can survive a replaced LOD1.
-            // Rebuild them from the reduced description's actual slot names.
-            for (int32 Section = Sm->GetSectionInfoMap().GetSectionNumber(Index) - 1; Section >= 0; --Section)
-                Sm->GetSectionInfoMap().Remove(Index, Section);
-            for (int32 Section = Sm->GetOriginalSectionInfoMap().GetSectionNumber(Index) - 1; Section >= 0; --Section)
-                Sm->GetOriginalSectionInfoMap().Remove(Index, Section);
             Sm->SetAutoComputeLODScreenSize(true);
         }
         Model->GetOutermost()->GetMetaData().SetValue(Model, *SourceKey(Index), *SourceHashes.FindRef(Base));
@@ -323,6 +320,7 @@ FString UAssetHiveModelCatalogLibrary::CompleteCharacterLods(UObject* Model, con
                     int32 Safe = Index - 1;
                     while (Safe > BaseIndex(Index) && (!IsComponentLod(Sm, Safe) || !QualityPasses(Safe))) --Safe;
                     if (const FMeshDescription* Previous = Sm->GetMeshDescription(Safe)) {
+                        if (!AssetHiveLodSections::Apply(*Sm, BaseIndex(Index), Index, *Previous)) continue;
                         Sm->CreateMeshDescription(Index, *Previous);
                         Sm->CommitMeshDescription(Index);
                         bRetry = true;
