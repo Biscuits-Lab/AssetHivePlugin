@@ -53,6 +53,15 @@ class Asset:
 
 
 class SuitImportTests(unittest.TestCase):
+    def test_preserved_unchanged_material_never_saves_preexisting_dirty_artist_work(self):
+        obj=Asset('old','/Game/MI_Locked.MI_Locked',{})
+        dirty=[types.SimpleNamespace(get_path_name=lambda:'/Game/MI_Locked')]
+        row={'key':'new','status':'unchanged','preserveExistingMaterial':True,'newTextureBindings':{}}
+        with patch.object(module.unreal.EditorLoadingAndSavingUtils,'get_dirty_content_packages',return_value=dirty), \
+             patch.object(module.EAL,'save_loaded_asset',side_effect=AssertionError('Must not save preserved material'),create=True):
+            module.ensure_job_saved([row],{'new':obj},{})
+        self.assertEqual(row['status'],'unchanged')
+
     def test_normal_send_preserves_edited_materials_even_when_source_and_template_changed(self):
         for family in ('suit', 'monster', 'npc', 'weapon', 'item'):
             for blockout in (True, False):

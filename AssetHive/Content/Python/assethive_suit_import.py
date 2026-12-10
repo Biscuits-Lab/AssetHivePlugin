@@ -316,7 +316,8 @@ def ensure_job_saved(rows, resolved, entries):
     def dirty_paths():
         return {package.get_path_name().split('.', 1)[0] for package in utility.get_dirty_content_packages()}
     handled = [(row, resolved[row['key']]) for row in rows
-               if row['status'] in ('success', 'unchanged') and resolved.get(row['key'])]
+               if row['status'] in ('success', 'unchanged') and resolved.get(row['key'])
+               and not (row.get('preserveExistingMaterial') and not row.get('newTextureBindings'))]
     def fail(row, obj, reason):
         row.update(status='failed', message='UE 资源未保存：' + object_path(obj)
                    + '；请检查此文件的 P4 签出状态后重新发送。' + str(reason))
@@ -1392,13 +1393,12 @@ def inspect(job):
             if known_existing and entry.get('kind') == 'material':
                 additions = existing_materials.missing_texture_bindings(obj, entry, association_api)
                 owner = str(EAL.get_metadata_tag(obj, KEY) or '')
-                migrate_owner = owner and owner != entry['key'] and previous.get('preservedMaterialOwner') != owner
-                row.update(action='updated' if additions else 'relinked' if migrate_owner else 'unchanged',
+                row.update(action='updated' if additions else 'unchanged',
                            preserveExistingMaterial=True, newTextureBindings=additions,
                            effectiveDependencies=[value['key'] for value in additions.values()],
                            effectiveUnresolvedMaterials=[], effectiveExternalMaterials={}, message='')
-                if migrate_owner:
-                    row['oldKey'] = owner
+                if owner and owner != entry['key']:
+                    row['preservedMaterialOwner'] = owner
                 rows.append(row)
                 continue
             validate_entry(entry, deleted_owners)
@@ -2350,7 +2350,7 @@ def apply_job(job):
                     saved['materialBindingVersion'] = 1
                 if row['action'] != 'unchanged':
                     stage = time.perf_counter()
-                    if row.get('preserveExistingMaterial') and records.get(key, {}).get('preservedMaterialOwner'):
+                    if row.get('preserveExistingMaterial') and (row.get('preservedMaterialOwner') or records.get(key, {}).get('preservedMaterialOwner')):
                         # A verified slot alias may reuse a shared artist material.
                         # Save additive parameters without taking over its identity.
                         if not EAL.save_loaded_asset(obj, only_if_is_dirty=False):
@@ -2412,8 +2412,8 @@ def apply_job(job):
                                        else prefix + '、'.join('LOD' + str(index) for index in missing) + ' 未生成，请在 UE 配置对应减面设置后重试发送。已提供的美术 LOD 保持不变。')
                             row['message'] = (row.get('message', '') + ' ' + warning).strip()
                 next_record = {**saved, 'path': row['path'], 'assetId': row['assetId']}
-                if row.get('preserveExistingMaterial') and records.get(key, {}).get('preservedMaterialOwner'):
-                    next_record.update(preservedMaterialOwner=records[key]['preservedMaterialOwner'], linkOnly=True, pathOnly=True)
+                if row.get('preserveExistingMaterial') and (row.get('preservedMaterialOwner') or records.get(key, {}).get('preservedMaterialOwner')):
+                    next_record.update(preservedMaterialOwner=row.get('preservedMaterialOwner') or records[key]['preservedMaterialOwner'], linkOnly=True, pathOnly=True)
                 if records.get(key, {}).get('linkRevision'):
                     next_record['linkRevision'] = records[key]['linkRevision']
                 if row['action'] == 'unchanged' and records.get(key, {}).get('linkOnly'):
