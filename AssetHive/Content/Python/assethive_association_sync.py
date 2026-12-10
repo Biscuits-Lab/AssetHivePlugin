@@ -292,7 +292,7 @@ def prepare(job, api):
             if (owner and owner != entry['key'] and owner not in shared_keys
                     and not blockout_slot_transition(entry, obj, entries, api)
                     and not reuse_slot_material(entry, obj, entries, api)
-                    and not api.legacy_blockout_key_matches(entry, owner, api.receipt(obj))):
+                    and not api.legacy_export_matches(entry, owner, api.receipt(obj))):
                 raise RuntimeError('该 UE 对象已属于另一个库资产，请 TA 核对归属：' + target)
             if (target.casefold() in used and used[target.casefold()] != entry['key']
                     and not (job.get('pathOnly') and entry['kind'] in ('material', 'texture'))):

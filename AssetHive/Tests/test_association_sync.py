@@ -79,7 +79,7 @@ class AssociationSyncTests(unittest.TestCase):
         module.unreal.AssetRegistryHelpers = types.SimpleNamespace(get_asset_registry=lambda: types.SimpleNamespace(get_assets_by_path=lambda root, **kwargs: [row for row in rows if str(row.package_name).startswith(root + '/')]))
         api = types.SimpleNamespace(read_registry=lambda: records or {}, KEY='owner', load=objects.get,
                                     EAL=types.SimpleNamespace(get_metadata_tag=lambda obj, key: obj.owner),
-                                    legacy_blockout_key_matches=lambda *args: False, receipt=lambda obj: {}, object_path=lambda obj: obj.get_path_name() if hasattr(obj, 'get_path_name') else next(path for path, value in objects.items() if value is obj),
+                                    legacy_export_matches=lambda *args: False, receipt=lambda obj: {}, object_path=lambda obj: obj.get_path_name() if hasattr(obj, 'get_path_name') else next(path for path, value in objects.items() if value is obj),
                                     imported_source_matches=lambda obj, entry, receipt: bool(entry.get('sourceHash') and entry['sourceHash'] == getattr(obj, 'source_hash', None)))
         api.confirmed_identity_target = lambda entry, previous: confirmed
         job = {'associationSync': True, 'pathOnly': path_only, 'associationSearchPath': search_path, 'suits': [{'entries': entries}]}

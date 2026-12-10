@@ -241,9 +241,25 @@ def legacy_blockout_key_matches(entry, old_key, saved):
                 and same_ue_package(saved['targetPath'], entry.get('targetPath')))
 
 
+def legacy_blockout_mesh_key_matches(entry, old_key, saved):
+    """Older imports included _Blockout in the part token, not the stage key."""
+    current = re.fullmatch(r'([^:]+):staticMesh:([^:]+):blockout', entry.get('key', ''))
+    return bool(current and old_key in (f'{current[1]}:staticMesh:{current[2]}blockout',
+                                        f'{current[1]}:staticMesh:{current[2]}blockout:blockout')
+                and entry.get('kind') == saved.get('kind') == 'staticMesh'
+                and entry.get('config', {}).get('materialMode') == 'blockout'
+                and saved.get('config', {}).get('materialMode') == 'blockout'
+                and saved.get('name') == entry.get('name')
+                and re.search(r'_Blockout$', entry.get('name', ''), re.I)
+                and saved.get('targetPath')
+                and same_ue_package(saved['targetPath'], entry.get('targetPath')))
+
+
 def legacy_export_matches(entry, old_key, saved):
     """Match only the same exported resource after its AssetHive owner ID changed."""
     if legacy_blockout_key_matches(entry, old_key, saved):
+        return True
+    if legacy_blockout_mesh_key_matches(entry, old_key, saved):
         return True
     # The stage suffix was added to static mesh identities after older
     # Blockout imports. Accept only this same owner's same part and object,
@@ -331,7 +347,7 @@ def ensure_job_saved(rows, resolved, entries):
         changed = False
         for row in rows:
             entry = entries.get(row['key'], {})
-            dependencies = set(entry.get('materials', {}).values()) | set(entry.get('textures', {}).values())
+            dependencies = set(row.get('effectiveDependencies', list(entry.get('materials', {}).values()) + list(entry.get('textures', {}).values())))
             if row['status'] in ('success', 'unchanged') and dependencies & failed:
                 row.update(status='failed', message='依赖资源未保存：' + '、'.join(sorted(dependencies & failed)) + '。请先处理对应的保存失败项，再重新发送。')
                 failed.add(row['key'])
@@ -1160,8 +1176,13 @@ def inspect(job):
     from types import SimpleNamespace
     import assethive_association_sync as association_rules
     association_api = SimpleNamespace(**globals())
+    import assethive_existing_materials as existing_materials
+    preserve_materials = bool(job.get('preserveExistingMaterials') and not job.get('associationSync'))
     normalize_character_lod_policy(job)
     normalize_monster_weapon_names(job)
+    if job.get('autoAssociate') and not job.get('associationSync'):
+        import assethive_auto_association
+        assethive_auto_association.prepare(job, association_api)
     if job.get('associationSync'):
         from types import SimpleNamespace
         import assethive_association_sync
@@ -1256,6 +1277,7 @@ def inspect(job):
         previous = records.get(entry['key'], {})
         obj = load(previous.get('path'))
         if obj and (str(EAL.get_metadata_tag(obj, KEY)) == entry['key'] or previous.get('linkOnly') and not str(EAL.get_metadata_tag(obj, KEY))
+                    or preserve_materials and existing_materials.known(entry, obj, previous, association_api)
                     or association_rules.blockout_slot_transition(entry, obj, planned.values(), association_api)
                     or association_rules.reuse_slot_material(entry, obj, planned.values(), association_api)
                     or previous.get('sharedMeshOwner') == str(EAL.get_metadata_tag(obj, KEY))
@@ -1314,6 +1336,7 @@ def inspect(job):
             previous_owner = str(EAL.get_metadata_tag(previous_obj, KEY) or '') if previous_obj else ''
             shared_keys = set(entry.get('sharedReferenceKeys', [])) | set(entry.get('associationReferenceKeys', []))
             if (previous_owner and previous_owner not in shared_keys | {entry['key']}
+                    and previous.get('preservedMaterialOwner') != previous_owner
                     and not association_rules.blockout_slot_transition(entry, previous_obj, planned.values(), association_api)
                     and not association_rules.reuse_slot_material(entry, previous_obj, planned.values(), association_api)
                     and not legacy_export_matches(entry, previous_owner, receipt(previous_obj))):
@@ -1363,6 +1386,21 @@ def inspect(job):
                     if (same_ue_package(object_path(actual_skeleton), entry.get('skeletonPath'))
                             and (same_mesh_source(prior, entry) or imported_source_matches(obj, entry))):
                         entry['skeletonImportRequired'] = False
+            known_existing = preserve_materials and existing_materials.known(entry, obj, previous, association_api)
+            if known_existing:
+                existing_materials.preserve_slots(entry, obj, association_api)
+            if known_existing and entry.get('kind') == 'material':
+                additions = existing_materials.missing_texture_bindings(obj, entry, association_api)
+                owner = str(EAL.get_metadata_tag(obj, KEY) or '')
+                migrate_owner = owner and owner != entry['key'] and previous.get('preservedMaterialOwner') != owner
+                row.update(action='updated' if additions else 'relinked' if migrate_owner else 'unchanged',
+                           preserveExistingMaterial=True, newTextureBindings=additions,
+                           effectiveDependencies=[value['key'] for value in additions.values()],
+                           effectiveUnresolvedMaterials=[], effectiveExternalMaterials={}, message='')
+                if migrate_owner:
+                    row['oldKey'] = owner
+                rows.append(row)
+                continue
             validate_entry(entry, deleted_owners)
             if obj:
                 check_existing_mesh_slots(obj, entry, previous)
@@ -1378,10 +1416,11 @@ def inspect(job):
                     if key and not blockout_transition and not shared_weapon and not shared_adoption and not legacy_export_matches(entry, key, old):
                         raise RuntimeError('此目标属于另一个库资产，不能覆盖')
                     legacy_blockout = legacy_blockout_key_matches(entry, key, old)
+                    legacy_blockout_mesh = legacy_blockout_mesh_key_matches(entry, key, old)
                     if shared_weapon:
                         row.update(action='unchanged', sharedMeshOwner=key,
                                    message='与已有武器的模型和材质相同，直接共用，无需重复发送。')
-                    elif legacy_blockout or blockout_transition or key and key.split(':', 1)[0] in deleted_owners:
+                    elif legacy_blockout or legacy_blockout_mesh or blockout_transition or key and key.split(':', 1)[0] in deleted_owners:
                         saved = reassociated_receipt(old, key, entry['key'])
                         same = all(saved.get(field) == entry.get(field) for field in
                                    ('sourceHash', 'config', 'skeletonPath', 'textures', 'materials', 'externalMaterials'))
@@ -1390,7 +1429,9 @@ def inspect(job):
                         if entry['kind'] == 'material':
                             current = current_material_values(obj, entry)
                             row['currentMaterial'] = current
-                            if material_conflicts(current, saved, entry):
+                            # Identity-only migration must retain UE appearance.
+                            # No source or settings changed, so there is nothing to overwrite.
+                            if not same and material_conflicts(current, saved, entry):
                                 row.update(status='conflict', message='UE 材质已手调：选择保留 UE 或采用本次映射')
                     else:
                         row.update(status='conflict', action='adopt', oldKey=key,
@@ -1402,7 +1443,7 @@ def inspect(job):
                     # desktop fingerprint was computed. Compare actual fields.
                     same_fingerprint = not entry.get('materialHandoff') and saved.get('fingerprint') == entry['fingerprint']
                     same_content = same_entry_content(saved, entry)
-                    if not same_content and entry['kind'] == 'skeletalMesh' and same_mesh_source(saved, entry):
+                    if not same_content and entry['kind'] in ('staticMesh', 'skeletalMesh') and same_mesh_source(saved, entry):
                         comparable = {**entry, 'materials': saved.get('materials'), 'externalMaterials': saved.get('externalMaterials')}
                         if same_entry_content(saved, comparable):
                             # Handoff resolves managed bindings into actual UE
@@ -1446,9 +1487,9 @@ def inspect(job):
                         row['currentMaterial'] = current
                         if material_conflicts(current, saved, entry):
                             row.update(status='conflict', message='UE 材质已手调：选择保留 UE 或采用本次映射')
-                if row['status'] == 'ready' and deferred_item_material_conflicts(obj, entry):
+                if row['status'] == 'ready' and not known_existing and deferred_item_material_conflicts(obj, entry):
                     row.update(status='conflict', message='此玩法物件已有手动材质：选择保留 UE 材质，或采用新母材质映射')
-            elif previous:
+            elif previous and not job.get('preserveExistingMaterials'):
                 row.update(status='missing', action='restore', message='UE 中已缺失：选择补回或跳过本次')
         except Exception as error:
             row.update(status='blocked', message=str(error))
@@ -1484,7 +1525,7 @@ def inspect(job):
     row_by_key = {row['key']: row for row in rows}
     for _, entry in resources:
         row = row_by_key[entry['key']]
-        if row['action'] != 'unchanged' or row['status'] != 'ready':
+        if row['action'] != 'unchanged' or row['status'] != 'ready' or row.get('preserveExistingMaterial'):
             continue
         obj = load(row.get('path'))
         repair = []
@@ -2126,7 +2167,8 @@ def apply_job(job):
                     resolved[key] = obj
                     row['status'] = 'unchanged'
                     continue
-                dependencies = entry.get('textures', {}) if entry['kind'] == 'material' else entry.get('materials', {})
+                dependencies = ({name: value['key'] for name, value in row.get('newTextureBindings', {}).items()}
+                                if row.get('preserveExistingMaterial') else entry.get('textures', {}) if entry['kind'] == 'material' else entry.get('materials', {}))
                 if entry.get('materialHandoff') and entry.get('adoptStaticMaterials') is False:
                     for dep in dependencies.values():
                         if dep not in resolved:
@@ -2153,7 +2195,12 @@ def apply_job(job):
                     destination, obj = relocate_resource(obj, destination, entry['targetPath'])
                 if row['action'] in ('renamed', 'updatedRenamed'):
                     destination, obj = relocate_resource(obj, destination, entry['targetPath'])
-                if row['action'] in ('unchanged', 'renamed', 'relinked'):
+                if row.get('preserveExistingMaterial'):
+                    if not obj:
+                        raise RuntimeError('UE 材质在执行时缺失，请重新检查')
+                    import assethive_existing_materials
+                    assethive_existing_materials.apply_missing(obj, row.get('newTextureBindings', {}), resolved, shared_api)
+                elif row['action'] in ('unchanged', 'renamed', 'relinked'):
                     if not obj:
                         raise RuntimeError('UE 资产在执行时缺失')
                     if row['action'] in ('renamed', 'relinked') and entry['kind'] != 'material' and entry.get('sourcePath'):
@@ -2298,11 +2345,18 @@ def apply_job(job):
                 if records.get(key, {}).get('linkRevision'):
                     saved['linkRevision'] = records[key]['linkRevision']
                 if entry['kind'] == 'material':
-                    saved['appliedMaterial'] = current_material_values(obj, entry)
+                    saved['appliedMaterial'] = (receipt(obj, records.get(key)).get('appliedMaterial', {})
+                                                if row.get('preserveExistingMaterial') else current_material_values(obj, entry))
                     saved['materialBindingVersion'] = 1
                 if row['action'] != 'unchanged':
                     stage = time.perf_counter()
-                    save(obj, saved)
+                    if row.get('preserveExistingMaterial') and records.get(key, {}).get('preservedMaterialOwner'):
+                        # A verified slot alias may reuse a shared artist material.
+                        # Save additive parameters without taking over its identity.
+                        if not EAL.save_loaded_asset(obj, only_if_is_dirty=False):
+                            raise RuntimeError('新增贴图参数未保存：' + object_path(obj))
+                    else:
+                        save(obj, saved)
                     timings['saveMs'] += round((time.perf_counter() - stage) * 1000)
                 if shared_updates:
                     assethive_shared_references.apply(shared_updates, obj, entry, records, shared_api)
@@ -2358,6 +2412,8 @@ def apply_job(job):
                                        else prefix + '、'.join('LOD' + str(index) for index in missing) + ' 未生成，请在 UE 配置对应减面设置后重试发送。已提供的美术 LOD 保持不变。')
                             row['message'] = (row.get('message', '') + ' ' + warning).strip()
                 next_record = {**saved, 'path': row['path'], 'assetId': row['assetId']}
+                if row.get('preserveExistingMaterial') and records.get(key, {}).get('preservedMaterialOwner'):
+                    next_record.update(preservedMaterialOwner=records[key]['preservedMaterialOwner'], linkOnly=True, pathOnly=True)
                 if records.get(key, {}).get('linkRevision'):
                     next_record['linkRevision'] = records[key]['linkRevision']
                 if row['action'] == 'unchanged' and records.get(key, {}).get('linkOnly'):
@@ -2394,7 +2450,13 @@ def suit_status(job):
             capabilities.append('characterStatusV3')
         if library and all(hasattr(library, name) for name in ('parse_link_mesh_source', 'release_link_mesh_source', 'reimport_linked_model', 'get_link_skeleton_bones', 'verify_groom_source', 'copy_groom_import_options')):
             capabilities.append('characterLinkOnlyV2')
+        capabilities.append('characterPerModelStagesV1')
+        capabilities.append('characterPreserveMaterialsV1')
         return {'entries': [], 'capabilities': capabilities}
+    if job.get('materialStageProbe'):
+        from types import SimpleNamespace
+        import assethive_model_stages
+        return assethive_model_stages.inspect(job, SimpleNamespace(**globals()))
     library = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
     if not library or not hasattr(library, 'query_character_status_assets'):
         raise RuntimeError('请更新 AssetHive 插件并重启编辑器，以使用轻量资源状态检查')
@@ -2414,6 +2476,11 @@ def suit_status(job):
     snapshot = json.loads(library.query_character_status_assets(list(records), list({value.get('path', '') for value in records.values()})))
     if snapshot.get('error'):
         raise RuntimeError(snapshot['error'])
+    recovered = {}
+    if job.get('autoAssociate'):
+        from types import SimpleNamespace
+        import assethive_auto_association
+        recovered = assethive_auto_association.recover_status(records, snapshot, SimpleNamespace(**globals()))
     by_key, by_path = {}, {}
     for row in snapshot['assets']:
         by_key.setdefault(row['key'], []).append(row['path'])
@@ -2421,6 +2488,8 @@ def suit_status(job):
     rows = []
     for key, value in records.items():
         found = by_key.get(key, [])
+        if key in recovered:
+            found = [recovered[key]]
         known = by_path.get(str(value.get('path') or '').split('.')[0].lower())
         if not found and known and value.get('linkOnly') and (not known['key'] or
                 value.get('kind') == 'staticMesh' and value.get('sharedMeshOwner') == known['key']):

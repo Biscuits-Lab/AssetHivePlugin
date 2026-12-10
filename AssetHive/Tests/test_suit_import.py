@@ -53,6 +53,63 @@ class Asset:
 
 
 class SuitImportTests(unittest.TestCase):
+    def test_normal_send_preserves_edited_materials_even_when_source_and_template_changed(self):
+        for family in ('suit', 'monster', 'npc', 'weapon', 'item'):
+            for blockout in (True, False):
+                entry = {'key':family+':material:body', 'kind':'material', 'name':'MI_Body',
+                         'targetPath':'/Game/Test/MI_Body', 'fingerprint':'new', 'sourceHash':'new', 'textures':{},
+                         'config':{'family':family, **({'blockoutMaterial':{'color':[1,0,0]}} if blockout else {})}}
+                obj = Asset(entry['key'], entry['targetPath'], {**entry, 'sourceHash':'old'})
+                self.records = {entry['key']:{**entry,'path':obj.path}}
+                self.job = {'preserveExistingMaterials':True,'suits':[{'assetId':family,'entries':[entry]}]}
+                with patch.object(module.unreal,'Material',Asset,create=True), \
+                     patch.object(module.unreal,'MaterialInstanceConstant',Asset,create=True), \
+                     patch('assethive_material_handoff.prepare'), \
+                     patch.object(module,'current_material_values',side_effect=AssertionError('Must not compare or reset UE shader')), \
+                     patch('assethive_association_sync.material_stage_matches',return_value=True):
+                    row = self.inspect({obj.path:obj})['entries'][0]
+                    self.assertEqual((row['status'],row['action']),('ready','unchanged'),row)
+                    self.assertTrue(row['preserveExistingMaterial'])
+
+    def test_normal_send_restores_missing_known_resources_without_extra_decision(self):
+        self.job['preserveExistingMaterials'] = True
+        row = self.inspect({})['entries'][0]
+        self.assertEqual((row['status'],row['action']),('ready','restore'))
+
+    def test_blockout_mesh_suffix_migration_requires_same_owner_stage_and_object(self):
+        for family in ('suit', 'monster', 'npc', 'weapon', 'item'):
+            key = family + ':staticMesh:body:blockout'
+            old_key = family + ':staticMesh:bodyblockout'
+            entry = {'key':key, 'kind':'staticMesh', 'name':'SM_Body_Blockout',
+                     'targetPath':'/Game/Test/SM_Body_Blockout', 'config':{'materialMode':'blockout'}}
+            saved = {**entry, 'key':old_key}
+            self.assertTrue(module.legacy_blockout_mesh_key_matches(entry, old_key, saved))
+            self.assertTrue(module.legacy_blockout_mesh_key_matches(entry, old_key + ':blockout', saved))
+            for bad in (old_key.replace(family + ':', 'other:'), old_key.replace('body', 'arm')):
+                self.assertFalse(module.legacy_blockout_mesh_key_matches(entry, bad, saved))
+            for change in ({'config':{}}, {'name':'SM_Other_Blockout'}, {'targetPath':'/Game/Other'}):
+                self.assertFalse(module.legacy_blockout_mesh_key_matches(entry, old_key, {**saved, **change}))
+
+    def test_blockout_identity_only_migration_preserves_manual_color_without_conflict(self):
+        import copy
+        old_key = 'owner:staticMesh:body:blockout:1234567890abcdef:mi'
+        entry = {'key':'owner:blockout:1234567890abcdef:mi','kind':'material','name':'MI_BO_Test',
+                 'targetPath':'/Game/Test/MI_BO_Test','fingerprint':'new','legacyBlockoutKey':old_key,
+                 'textures':{},'sourceHash':'gray','config':{'blockoutMaterial':{'color':[.1,.1,.1]}}}
+        saved = {**copy.deepcopy(entry), 'key':old_key, 'fingerprint':'old',
+                 'appliedMaterial':{'blockout':{'color':[.1,.1,.1]}}}
+        obj = Asset(old_key,entry['targetPath'],saved)
+        self.job = {'suits':[{'assetId':'owner','entries':[entry]}]}
+        self.records = {old_key:{**saved,'path':obj.path}}
+        with patch.object(module,'current_material_values',return_value={'blockout':{'color':[.8,.2,.1]}}), \
+             patch('assethive_material_handoff.prepare', create=True):
+            row = self.inspect({obj.path:obj})['entries'][0]
+            self.assertEqual((row['status'],row['action']),('ready','relinked'),row)
+            entry['sourceHash']='new-source'
+            entry['config']['blockoutMaterial']['color']=[.2,.3,.4]
+            row = self.inspect({obj.path:obj})['entries'][0]
+            self.assertEqual(row['status'],'conflict',row)
+
     def test_legacy_static_upgrade_is_an_explicit_update_and_repeated_formal_check_is_unchanged(self):
         import copy
         entry = {'key':'old:staticMesh:body','kind':'staticMesh','name':'SM_Old',
