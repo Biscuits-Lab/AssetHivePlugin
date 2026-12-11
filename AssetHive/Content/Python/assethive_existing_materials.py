@@ -29,8 +29,8 @@ def preserve_slots(entry, obj, api):
         entry['unresolvedMaterials'] = [value for value in entry.get('unresolvedMaterials', []) if value != name]
 
 
-def missing_texture_bindings(obj, entry, api):
-    """Only fill supported empty parameters. Never replace a UE override."""
+def missing_texture_bindings(obj, entry, api, previous=None):
+    """Fill empty parameters; apply explicitly approved new channels once."""
     if not isinstance(obj, api.unreal.MaterialInstanceConstant) or not entry.get('textures'):
         return {}
     available = {str(name) for name in api.MEL.get_texture_parameter_names(obj)}
@@ -39,24 +39,41 @@ def missing_texture_bindings(obj, entry, api):
     parameters = api.base_material_parameters(obj)
     for channel, aliases in {'ShadingMask': ['Shading Mask_VT', 'Shading Mask'],
                              'D': ['Diffuse_VT', 'Diffuse', 'VT_DiffuseColor'],
-                             'N': ['Normal_VT', 'Normal'], 'ORM': ['ORM_VT', 'ORM']}.items():
+                             'N': ['Normal_VT', 'Normal'], 'ORM': ['ORM_VT', 'ORM'],
+                             'A': ['OpacityMasked_VT', 'OpacityMasked', 'VT_Alpha'],
+                             'Opacity': ['VT_Alpha', 'OpacityMasked_VT', 'OpacityMasked'],
+                             'SS': ['SSS_VT'], 'Scatter': ['SSS_VT'],
+                             'Root': ['VT_Root'], 'ID': ['VT_Unique_Hair_ID'],
+                             'Height': ['VT_Depth', 'IrisHeight'], 'Tangent': ['VT_FlowMap'],
+                             'E': ['Emissive_VT', 'Emissive_Tex_VT', 'VT_Emissive', 'Emissive', 'IrisEmissiveColorTex']}.items():
         if channel not in parameters:
             matches = [name for name in aliases if name in available]
             if len(matches) == 1:
                 parameters[channel] = matches[0]
     result = {}
+    approved = entry.get('confirmedTextureAdditions', {})
+    handled = (api.receipt(obj, previous or {}) if approved else {}).get('confirmedTextureAdditions', {})
     for channel, key in entry.get('textures', {}).items():
         parameter = parameters.get(channel)
-        if parameter in available and not api.MEL.get_material_instance_texture_parameter_value(obj, parameter):
-            result[channel] = {'key': key, 'parameter': parameter}
+        confirmed = bool(approved.get(channel) and handled.get(channel) != approved[channel])
+        if confirmed and parameter not in available:
+            raise RuntimeError('当前 UE 材质未提供新增贴图参数：' + channel)
+        if parameter in available and (confirmed or not api.MEL.get_material_instance_texture_parameter_value(obj, parameter)):
+            result[channel] = {'key': key, 'parameter': parameter, **({'confirmed': True} if confirmed else {})}
     return result
 
 
 def apply_missing(obj, bindings, resolved, api):
-    for binding in bindings.values():
+    for channel, binding in bindings.items():
         texture = resolved.get(binding['key'])
         if not texture:
             raise RuntimeError('新增贴图尚未完成：' + binding['key'])
         # Recheck at execution time, preserving any intervening UE edit.
-        if not api.MEL.get_material_instance_texture_parameter_value(obj, binding['parameter']):
+        if binding.get('confirmed') or not api.MEL.get_material_instance_texture_parameter_value(obj, binding['parameter']):
             api.MEL.set_material_instance_texture_parameter_value(obj, binding['parameter'], texture)
+            if channel == 'E':
+                switches = {str(name) for name in api.MEL.get_static_switch_parameter_names(obj)}
+                for switch in ('Use Emissive', 'UseEmissive', 'EyeEmissive_UseEmissive'):
+                    if switch in switches:
+                        api.MEL.set_material_instance_static_switch_parameter_value(obj, switch, True)
+                        break

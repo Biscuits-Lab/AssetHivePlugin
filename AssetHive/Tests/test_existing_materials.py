@@ -9,6 +9,39 @@ import assethive_auto_association as automatic
 
 
 class ExistingMaterialTests(unittest.TestCase):
+    def test_confirmed_shared_emissive_applies_once_and_preserves_other_artist_settings(self):
+        class Material: pass
+        obj=Material(); old=object(); new=object(); values={'Diffuse_VT':old,'Emissive_VT':old}
+        switches={'Use Emissive':False,'ArtistSwitch':True}; saved={}
+        api=types.SimpleNamespace(unreal=types.SimpleNamespace(MaterialInstanceConstant=Material),
+            receipt=lambda *args:saved,base_material_parameters=lambda obj:{'D':'Diffuse_VT'},
+            MEL=types.SimpleNamespace(get_texture_parameter_names=lambda obj:list(values),
+                get_material_instance_texture_parameter_value=lambda obj,name:values[name],
+                set_material_instance_texture_parameter_value=lambda obj,name,value:values.update({name:value}),
+                get_static_switch_parameter_names=lambda obj:list(switches),
+                set_material_instance_static_switch_parameter_value=lambda obj,name,value:switches.update({name:value})))
+        entry={'textures':{'D':'diffuse','E':'emissive'},'confirmedTextureAdditions':{'E':'approval1'}}
+        bindings=module.missing_texture_bindings(obj,entry,api)
+        self.assertEqual(list(bindings),['E'])
+        module.apply_missing(obj,bindings,{'emissive':new},api)
+        self.assertIs(values['Emissive_VT'],new);self.assertIs(values['Diffuse_VT'],old)
+        self.assertEqual(switches,{'Use Emissive':True,'ArtistSwitch':True})
+        saved.update(confirmedTextureAdditions=entry['confirmedTextureAdditions'])
+        values['Emissive_VT']=old;switches['Use Emissive']=False
+        self.assertEqual(module.missing_texture_bindings(obj,entry,api),{})
+
+    def test_confirmed_shared_channels_use_actual_parent_parameters(self):
+        class Material: pass
+        for channel, parameter in [('Opacity','VT_Alpha'),('A','OpacityMasked_VT'),('SS','SSS_VT'),('Root','VT_Root')]:
+            with self.subTest(channel=channel):
+                api=types.SimpleNamespace(unreal=types.SimpleNamespace(MaterialInstanceConstant=Material),
+                    receipt=lambda *args:{},base_material_parameters=lambda obj:{},
+                    MEL=types.SimpleNamespace(get_texture_parameter_names=lambda obj:[parameter],
+                        get_material_instance_texture_parameter_value=lambda *args:object()))
+                entry={'textures':{channel:'map'},'confirmedTextureAdditions':{channel:'approved'}}
+                self.assertEqual(module.missing_texture_bindings(Material(),entry,api),
+                    {channel:{'key':'map','parameter':parameter,'confirmed':True}})
+
     def test_verified_slot_alias_keeps_shared_material_owner_but_rejects_later_foreign_owner(self):
         class Material: pass
         obj=Material();obj.owner='asset:old-material'

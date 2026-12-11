@@ -1391,7 +1391,7 @@ def inspect(job):
             if known_existing:
                 existing_materials.preserve_slots(entry, obj, association_api)
             if known_existing and entry.get('kind') == 'material':
-                additions = existing_materials.missing_texture_bindings(obj, entry, association_api)
+                additions = existing_materials.missing_texture_bindings(obj, entry, association_api, previous)
                 owner = str(EAL.get_metadata_tag(obj, KEY) or '')
                 row.update(action='updated' if additions else 'unchanged',
                            preserveExistingMaterial=True, newTextureBindings=additions,
@@ -2452,6 +2452,7 @@ def suit_status(job):
             capabilities.append('characterLinkOnlyV2')
         capabilities.append('characterPerModelStagesV1')
         capabilities.append('characterPreserveMaterialsV1')
+        capabilities.append('characterSharedTextureAdditionsV1')
         return {'entries': [], 'capabilities': capabilities}
     if job.get('materialStageProbe'):
         from types import SimpleNamespace
