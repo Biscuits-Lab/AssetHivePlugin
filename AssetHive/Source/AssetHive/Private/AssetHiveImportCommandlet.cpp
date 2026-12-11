@@ -9022,6 +9022,11 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
         bIs3DAsset, bThirdPartyAssetTags, FixedTriangleBudget);
     FString AssetDestinationPath =
         bUsesObjectMaterial ? UAssetHiveSettings::EnvironmentImportRootPath : DestinationPath;
+	if (bIsHdri) {
+		// HDRI 统一归入环境资产目录，不依赖客户端版本或通用导入根目录。
+		AssetDestinationPath = UAssetHiveSettings::EnvironmentImportRootPath;
+		CategoryFolder = TEXT("HDRI");
+	}
     if (AssetType == TEXT("3dplant")) {
       // md §5.2：Content/Environment/Asset/Vegetation/<Tree|Bush|Grass|Micro|HeroFoliage>/
       AssetDestinationPath = FString(UAssetHiveSettings::EnvironmentImportRootPath) / TEXT("Vegetation");
@@ -11461,7 +11466,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetHiveOverwriteConfirmationTest, "AssetHive
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FAssetHiveOverwriteConfirmationTest::RunTest(const FString&) {
   FAssetHiveMeshStaging Fixture;
-  Fixture.Folder = TEXT("/Game/AssetHiveOverwriteTest_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+  Fixture.Folder = FString(UAssetHiveSettings::EnvironmentImportRootPath) / TEXT("HDRI") /
+      (TEXT("AssetHiveOverwriteTest_") + FGuid::NewGuid().ToString(EGuidFormats::Digits) + TEXT("_test"));
   const FString Source = FPaths::CreateTempFilename(*FPaths::ProjectSavedDir(), TEXT("AssetHiveOverwrite"), TEXT(".hdr"));
   ON_SCOPE_EXIT { IFileManager::Get().Delete(*Source); };
   const ANSICHAR Header[] = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 8 +X 16\n";
@@ -11478,6 +11484,8 @@ bool FAssetHiveOverwriteConfirmationTest::RunTest(const FString&) {
   Asset->SetStringField(TEXT("id"), TEXT("test"));
   Asset->SetStringField(TEXT("name"), TEXT("Sky"));
   Asset->SetStringField(TEXT("assetType"), TEXT("hdri"));
+  Asset->SetStringField(TEXT("assetFolderName"), FPaths::GetCleanFilename(Fixture.Folder));
+  Asset->SetStringField(TEXT("categoryFolder"), TEXT("LegacySkyCategory"));
   Asset->SetArrayField(TEXT("textureFiles"), {MakeShared<FJsonValueString>(Source)});
   Asset->SetArrayField(TEXT("textureSlots"), {MakeShared<FJsonValueObject>(Slot)});
   auto Job = MakeShared<FJsonObject>();
@@ -11489,17 +11497,18 @@ bool FAssetHiveOverwriteConfirmationTest::RunTest(const FString&) {
   int32 Prompts = 0;
   bool bAllowOverwrite = false;
   const auto RunImport = [&] {
-    return Importer->ImportJob(Job, Fixture.Folder, {}, &Folders, &Results,
+    return Importer->ImportJob(Job, TEXT("/Game/LegacyAssetHiveRoot"), {}, &Folders, &Results,
         [&](const FString& Name, const FString& Path) {
           ++Prompts;
           TestEqual(TEXT("Prompt names the asset"), Name, FString(TEXT("Sky")));
-          TestTrue(TEXT("Prompt shows the destination"), Path.StartsWith(Fixture.Folder + TEXT("/")));
+          TestEqual(TEXT("HDRI ignores the general root and legacy category"), Path, Fixture.Folder);
           return bAllowOverwrite;
         });
   };
   if (!TestEqual(TEXT("Import fresh asset"), RunImport(), 0) ||
       !TestEqual(TEXT("New asset produces no prompt"), Prompts, 0) ||
       !TestEqual(TEXT("New asset produces one folder"), Folders.Num(), 1)) return false;
+  TestEqual(TEXT("HDRI imports under the fixed environment directory"), Folders[0], Fixture.Folder);
   TArray<FAssetData> Assets;
   FAssetRegistryModule::GetRegistry().GetAssetsByPath(FName(*Folders[0]), Assets);
   if (!TestEqual(TEXT("Imported HDRI is registered"), Assets.Num(), 1)) return false;
@@ -11731,6 +11740,7 @@ bool FAssetHiveDirtyImportTest::RunTest(const FString &Parameters) {
   Asset->SetStringField(TEXT("name"), TEXT("DirtyProbe"));
   Asset->SetStringField(TEXT("id"), TEXT("test"));
   Asset->SetStringField(TEXT("assetType"), TEXT("hdri"));
+  Asset->SetStringField(TEXT("assetFolderName"), FPaths::GetCleanFilename(Root) + TEXT("_test"));
   Asset->SetArrayField(TEXT("textureFiles"), {MakeShared<FJsonValueString>(Source)});
   auto Slot = MakeShared<FJsonObject>();
   Slot->SetStringField(TEXT("file"), Source);

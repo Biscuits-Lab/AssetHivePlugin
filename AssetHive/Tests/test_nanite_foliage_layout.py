@@ -61,12 +61,12 @@ class NaniteFoliageLayoutTests(unittest.TestCase):
                     patch.object(module, 'prepare_materials', return_value=({'g': material}, [])), \
                     patch.object(module, 'import_variant', side_effect=lambda *_args, **_kw: (mesh, [mesh])) as imp, \
                     patch.object(module, 'apply_collision_proxy', return_value=proxy) as apply, \
-                    patch.object(module, 'rebuild_physics_asset', return_value=[mesh]) as rebuild, patch.object(module, 'save_asset'):
+                    patch.object(module, 'save_asset') as save:
                     module.run_job({'asset': asset, 'folder': '/Game/Test'})
                     importing = not exists or 'mesh' in policy
                     self.assertEqual(imp.call_count, int(importing))
                     self.assertEqual(apply.call_count, int(importing and enabled))
-                    self.assertEqual(rebuild.call_count, int(importing and not enabled))
+                    self.assertEqual([call.args[0] for call in save.call_args_list], ([mesh, proxy] if enabled else [mesh]) if importing else [])
 
     def test_proxy_clears_only_primary_physics_after_successful_import(self):
         class Mesh:
@@ -191,10 +191,13 @@ class NaniteFoliageLayoutTests(unittest.TestCase):
                 return self.path
         mesh = Mesh()
         options, task = Mock(), Mock()
-        task.get_objects.return_value = [mesh]
+        def imported_objects():
+            mesh.path = task.destination_path + "/SK_Env_Foliage_Test_01"
+            return [mesh]
+        task.get_objects.side_effect = imported_objects
         unreal = SimpleNamespace(SkeletalMesh=Mesh, load_asset=Mock(side_effect=[None, mesh]),
             UsdStageImportOptions=lambda: options, AssetImportTask=lambda: task, UsdStageAssetImportFactory=object,
-            ReplaceAssetPolicy=SimpleNamespace(REPLACE="replace"), AssetToolsHelpers=Mock())
+            ReplaceAssetPolicy=SimpleNamespace(REPLACE="replace"), AssetToolsHelpers=Mock(), SystemLibrary=Mock())
         def publish(*_):
             mesh.path = "/Game/Test/Test_01/SKM/SK_Env_Foliage_Test_01"
         with patch.dict("sys.modules", {"unreal": unreal}), patch.object(module, "prepare_stage", return_value="test.usda"), \
@@ -203,6 +206,8 @@ class NaniteFoliageLayoutTests(unittest.TestCase):
             module.import_variant({"name": "Test_01"}, "/Game/Test", {"Grass": "/Game/MI.Grass"}, "derived")
         options.set_editor_property.assert_any_call("merge_identical_material_slots", True)
         voxels.assert_called_once_with([mesh], mesh)
+        unreal.SystemLibrary.execute_console_command.assert_any_call(None, "USD.GeneratePhysicsAssets 0")
+        self.assertRegex(task.destination_path, r"^/Game/Test/_Import/[0-9a-f]{32}$")
 
     def test_voxel_defaults_cover_assembly_and_parts_without_resetting_settings(self):
         writes = []
@@ -309,44 +314,6 @@ class NaniteFoliageLayoutTests(unittest.TestCase):
             module.cleanup_staging("/Game/NaniteFoliage")
         library.delete_directory.assert_not_called()
 
-    def test_failed_physics_generation_does_not_replace_existing_asset(self):
-        class PhysicsAsset:
-            pass
-        existing = PhysicsAsset()
-        native = Mock()
-        native.create_physics_asset.return_value = None
-        library = Mock()
-        library.does_asset_exist.return_value = False
-        unreal = SimpleNamespace(PhysicsAsset=PhysicsAsset, load_asset=lambda _: existing,
-                                 EditorAssetLibrary=library, SkeletalMeshEditorSubsystem=native)
-        mesh = Mock()
-        mesh.get_name.return_value = "SK_Env_Foliage_Grass_01"
-        with patch.dict("sys.modules", {"unreal": unreal}), patch.object(module, "publish_assets") as publish:
-            with self.assertRaisesRegex(RuntimeError, "物理资产重建失败"):
-                module.rebuild_physics_asset(mesh, [mesh, existing], "/Game/NaniteFoliage", {"name": "Grass_01"})
-        publish.assert_not_called()
-        native.assign_physics_asset.assert_not_called()
-
-    def test_assembly_rebuild_preserves_part_physics(self):
-        class PhysicsAsset:
-            pass
-        part, rebuilt = PhysicsAsset(), PhysicsAsset()
-        native = Mock()
-        native.create_physics_asset.return_value = rebuilt
-        native.is_physics_asset_compatible.return_value = True
-        native.assign_physics_asset.return_value = True
-        library = Mock()
-        library.does_asset_exist.return_value = False
-        unreal = SimpleNamespace(PhysicsAsset=PhysicsAsset, load_asset=lambda _: None,
-                                 EditorAssetLibrary=library, SkeletalMeshEditorSubsystem=native)
-        mesh = Mock()
-        mesh.get_name.return_value = "SK_Env_Foliage_Tree_01"
-        with patch.dict("sys.modules", {"unreal": unreal}), patch.object(module, "publish_assets") as publish:
-            objects = module.rebuild_physics_asset(mesh, [mesh, part], "/Game/NaniteFoliage", {"name": "Tree_01"})
-        self.assertEqual(objects, [mesh, part, rebuilt])
-        publish.assert_called_once_with([(rebuilt, "/Game/NaniteFoliage/Tree_01/PhyAssets/PHYS_Env_Foliage_Tree_01")])
-        native.assign_physics_asset.assert_called_once_with(mesh, rebuilt)
-
     def test_material_overwrite_removes_obsolete_texture_overrides(self):
         class Material:
             def __init__(self):
@@ -376,7 +343,7 @@ class NaniteFoliageLayoutTests(unittest.TestCase):
         parent, material = Material(), Material()
         editing = Mock()
         editing.get_texture_parameter_names.return_value = []
-        mesh, physics = Mock(), Mock()
+        mesh = Mock()
         mesh.get_path_name.return_value = "/Game/Test/Tree_01/SKM/SK_Env_Foliage_Tree_01"
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "source.usda"
@@ -393,14 +360,13 @@ class NaniteFoliageLayoutTests(unittest.TestCase):
                 with self.subTest(policy=policy), patch.dict("sys.modules", {"unreal": unreal}), \
                         patch.object(module, "resource_layout", return_value={"g": {"material": "/Game/Test/MI/Tree", "textures": {}}}), \
                         patch.object(module, "import_variant", return_value=(mesh, [mesh])) as import_mesh, \
-                        patch.object(module, "rebuild_physics_asset", return_value=[mesh, physics]) as rebuild, \
                         patch.object(module, "save_asset") as save, patch.object(module, "cleanup_staging"), patch.object(module, "migrate_legacy_names"):
                     asset["meshOverwritePolicy"] = policy
                     module.run_job({"asset": asset, "folder": "/Game/Test"})
                     saved = [call.args[0] for call in save.call_args_list]
                     self.assertEqual(material in saved, "material" in policy)
                     self.assertEqual(import_mesh.call_count, int("mesh" in policy))
-                    self.assertEqual(rebuild.call_count, int("mesh" in policy))
+                    self.assertEqual([obj for obj in saved if obj != material], [mesh] if "mesh" in policy else [])
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import uuid
 from copy import deepcopy
 
 PARENTS = {
@@ -242,29 +243,16 @@ def publish_geometry(objects, folder, variant):
     return publish_assets(plans)
 
 
-def rebuild_physics_asset(mesh, objects, folder, variant):
-    """从最终主网格重建物理数据，生成成功后才替换原资产及引用。"""
-    import unreal
-    base, mesh_folder, _ = variant_paths(folder, variant)
-    target = f"{folder}/{safe_name(variant['name'])}/PhyAssets/PHYS_{base}"
-    existing = unreal.load_asset(target)
-    if existing and not isinstance(existing, unreal.PhysicsAsset):
-        raise RuntimeError(f"物理资产目标类型不一致：{target}")
-    generated_path = f"{mesh_folder}/{mesh.get_name()}_PhysicsAsset"
-    if unreal.EditorAssetLibrary.does_asset_exist(generated_path):
-        raise RuntimeError(f"物理资产生成路径已被占用：{generated_path}")
-    # 原生接口使用 UE 默认胶囊、骨骼尺寸和约束规则；不沿用 USD 导入中途的结果。
-    rebuilt = unreal.SkeletalMeshEditorSubsystem.create_physics_asset(mesh, False, 0)
-    if not isinstance(rebuilt, unreal.PhysicsAsset):
-        raise RuntimeError(f"物理资产重建失败：{mesh.get_path_name()}")
-    if not unreal.SkeletalMeshEditorSubsystem.is_physics_asset_compatible(mesh, rebuilt):
-        raise RuntimeError(f"重建后的物理资产与骨架不兼容：{mesh.get_path_name()}")
-    updated_objects = [obj for obj in objects if obj != existing]
-    publish_assets([(rebuilt, target)])
-    # Assembly 主体独立绑定；部件自身的 PhysicsAsset 不替换为整棵树的数据。
-    if not unreal.SkeletalMeshEditorSubsystem.assign_physics_asset(mesh, rebuilt):
-        raise RuntimeError(f"无法绑定重建的物理资产：{target}")
-    return updated_objects + [rebuilt]
+def import_usd_without_physics(task):
+	"""NF 主体和部件都不生成物理资产；恢复全局选项，避免影响其他 USD 导入。"""
+	import unreal
+	flag = "USD.GeneratePhysicsAssets"
+	previous = unreal.SystemLibrary.get_console_variable_int_value(flag)
+	try:
+		unreal.SystemLibrary.execute_console_command(None, flag + " 0")
+		unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
+	finally:
+		unreal.SystemLibrary.execute_console_command(None, flag + " " + str(previous))
 
 
 def collision_proxy_path(folder, variant):
@@ -573,14 +561,15 @@ def import_variant(variant, folder, material_paths, derived_dir, preserve_materi
     options.set_editor_property("existing_asset_policy", unreal.ReplaceAssetPolicy.REPLACE)
     task = unreal.AssetImportTask()
     task.filename = filename
-    staging = f"{folder}/_Import"
+    # 每次导入独立暂存，避免同进程重导时的 Assembly 软引用解析到旧部件重定向。
+    staging = f"{folder}/_Import/{uuid.uuid4().hex}"
     task.destination_path = staging
     task.options = options
     task.factory = unreal.UsdStageAssetImportFactory()
     task.automated = True
     task.replace_existing = True
     task.save = False
-    unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
+    import_usd_without_physics(task)
     objects = list(task.get_objects())
     imported_primary = primary_import_mesh(objects, variant)
     for obj in objects:
@@ -665,8 +654,6 @@ def run_job(job):
             raise RuntimeError(error)
         if uses_collision_proxy(asset, variant):
             objects.append(apply_collision_proxy(mesh, variant, folder))
-        else:
-            objects = rebuild_physics_asset(mesh, objects, folder, variant)
         for obj in objects:
             save_asset(obj)
         imported.append(mesh.get_path_name())
