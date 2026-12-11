@@ -25,13 +25,50 @@ class OptionalWholePlantAOTests(unittest.TestCase):
 
     def test_ao_import_is_linear_masks_and_matches_virtual_parent(self):
         texture = Mock()
-        api = SimpleNamespace(Texture2D=Mock, AssetImportTask=SimpleNamespace, load_asset=Mock(side_effect=[None, texture]),
-            AssetToolsHelpers=Mock(), TextureCompressionSettings=SimpleNamespace(TC_NORMALMAP="normal", TC_MASKS="masks", TC_DEFAULT="default"))
+        texture.get_path_name.return_value = "/Game/Test/T_AO.T_AO"
+        api = SimpleNamespace(Texture2D=Mock, AssetImportTask=lambda: SimpleNamespace(get_objects=lambda: [texture]), load_asset=Mock(side_effect=[None, texture]),
+            AssetToolsHelpers=Mock(), SystemLibrary=SimpleNamespace(get_console_variable_int_value=lambda _: 160),
+            TextureCompressionSettings=SimpleNamespace(TC_NORMALMAP="normal", TC_MASKS="masks", TC_DEFAULT="default"))
         with patch.dict("sys.modules", {"unreal": api}), patch.object(nf, "save_asset"):
             self.assertIs(nf.import_texture("ao.png", "/Game/Test", "T_AO", "UV2AO", True), texture)
         texture.set_editor_property.assert_any_call("srgb", False)
         texture.set_editor_property.assert_any_call("compression_settings", "masks")
         texture.set_editor_property.assert_any_call("virtual_texture_streaming", True)
+
+    def test_long_texture_path_import_restores_interchange_limit(self):
+        destination = "/Game/Environment/Asset/Vegetation/Tree/ThirdParty/Baltic_Pine_fhqvqaf/NaniteFoliage/Baltic_Pine_01/Tex"
+        name = "T_Env_Foliage_fhqvqaf_01_Trunk_Baltic_Pine_01_A_Baked_Mat_NF_D"
+        needed = len(destination) + 2 + len(name)
+        for previous, fail in [(160, False), (160, True), (needed - 1, False), (needed - 1, True), (220, False), (220, True)]:
+            texture, asset_tools, system = Mock(), Mock(), Mock()
+            texture.get_path_name.return_value = destination + "/" + name + "." + name
+            system.get_console_variable_int_value.return_value = previous
+            if fail:
+                asset_tools.import_asset_tasks.side_effect = RuntimeError("import failure")
+            api = SimpleNamespace(Texture2D=Mock, AssetImportTask=lambda: SimpleNamespace(get_objects=lambda: [texture]),
+                load_asset=Mock(side_effect=[None, texture]), SystemLibrary=system,
+                AssetToolsHelpers=SimpleNamespace(get_asset_tools=lambda: asset_tools),
+                TextureCompressionSettings=SimpleNamespace(TC_DEFAULT="default"))
+            with self.subTest(previous=previous, fail=fail), patch.dict("sys.modules", {"unreal": api}), patch.object(nf, "save_asset"):
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, "import failure"):
+                        nf.import_texture("bark.png", destination, name, "Diffuse", True)
+                else:
+                    self.assertIs(nf.import_texture("bark.png", destination, name, "Diffuse", True), texture)
+            calls = [(None, f"Interchange.MaxAssetPathLength {needed}"), (None, f"Interchange.MaxAssetPathLength {previous}")] if needed > previous else []
+            self.assertEqual([c.args for c in system.execute_console_command.call_args_list], calls)
+
+    def test_truncated_reimport_cannot_report_unchanged_old_texture_as_success(self):
+        old, imported, system = Mock(), Mock(), Mock()
+        imported.get_path_name.return_value = "/Game/Test/Truncated.Truncated"
+        system.get_console_variable_int_value.return_value = 160
+        api = SimpleNamespace(Texture2D=Mock, load_asset=Mock(return_value=old), SystemLibrary=system,
+            AssetImportTask=lambda: SimpleNamespace(get_objects=lambda: [imported]), AssetToolsHelpers=Mock())
+        with patch.dict("sys.modules", {"unreal": api}), patch.object(nf, "save_asset") as save:
+            with self.assertRaisesRegex(RuntimeError, "未生成指定名称"):
+                nf.import_texture("new.png", "/Game/Test", "Expected", "Diffuse", True)
+        save.assert_not_called()
+        api.load_asset.assert_called_once_with("/Game/Test/Expected")
 
     def test_optional_ao_first_import_and_reimport_bind_explicit_parameter(self):
         class Material:

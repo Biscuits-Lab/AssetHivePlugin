@@ -400,7 +400,24 @@ def import_texture(file, destination, name, slot, overwrite):
     task.automated = True
     task.replace_existing = True
     task.save = False
-    unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
+    # Interchange 默认会把超过 160 字符的包路径截短，随后按原名查找就失败。
+    # 只在本次同步导入期间扩大命名预算；原生系统路径上限仍由引擎检查。
+    variable = "Interchange.MaxAssetPathLength"
+    previous_limit = unreal.SystemLibrary.get_console_variable_int_value(variable)
+    # 内部 PackagePath 可能自带尾部分隔符，名称预算还会再预留一个字符。
+    required_limit = len(destination.rstrip("/")) + 2 + len(name)
+    changed_limit = required_limit > previous_limit
+    if changed_limit:
+        unreal.SystemLibrary.execute_console_command(None, f"{variable} {required_limit}")
+    try:
+        unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
+    finally:
+        if changed_limit:
+            unreal.SystemLibrary.execute_console_command(None, f"{variable} {previous_limit}")
+    expected_path = f"{destination}/{name}"
+    if not any(isinstance(obj, unreal.Texture2D) and obj.get_path_name().split(".", 1)[0] == expected_path
+               for obj in task.get_objects()):
+        raise RuntimeError(f"纹理导入未生成指定名称（请检查路径长度）：{expected_path}")
     texture = unreal.load_asset(f"{destination}/{name}")
     if not isinstance(texture, unreal.Texture2D):
         raise RuntimeError(f"纹理导入失败：{file}")
@@ -636,6 +653,8 @@ def run_job(job):
     materials, updated_materials = prepare_materials(asset, folder, force_groups)
     derived_dir = Path(unreal.Paths.project_saved_dir()) / "AssetHive" / "NaniteFoliage" / hashlib.sha256(folder.encode()).hexdigest()[:16]
     imported = []
+    imported_variants = []
+    assembly_cleanup = []
     for variant in manifest["variants"]:
         if variant not in missing and "mesh" not in targets:
             continue
@@ -651,12 +670,22 @@ def run_job(job):
         for obj in objects:
             save_asset(obj)
         imported.append(mesh.get_path_name())
+        imported_variants.append((variant, mesh))
+    from assethive_nf_assembly_reuse import has_authored_source_parts
+    reuse_parts = manifest.get("reuseAssemblyParts") is True or has_authored_source_parts(manifest["variants"])
+    if reuse_parts and imported_variants:
+        from assethive_nf_assembly_reuse import share_imported_parts, schedule_obsolete_cleanup
+        shared = share_imported_parts(asset, folder, imported_variants, resource_layout(asset, folder), preserve_existing_bindings="material" not in targets)
+        for obj in shared["objects"] + [mesh for _, mesh in imported_variants]:
+            save_asset(obj)
+        assembly_cleanup = shared["obsolete"]
+        schedule_obsolete_cleanup(shared["obsolete"], folder)
     # 首次使用可能补写用途状态；只补存本次创建/覆盖的 MI，不保存用户未选择覆盖的材质。
     if imported:
         for material in updated_materials:
             save_asset(material)
     cleanup_staging(folder)
-    return {"ok": True, "meshes": imported, "materialGroups": len(materials)}
+    return {"ok": True, "meshes": imported, "materialGroups": len(materials), "obsoleteAssemblyPackages": assembly_cleanup}
 
 
 def run_job_file(input_file, output_file):
