@@ -37,6 +37,9 @@ def missing_texture_bindings(obj, entry, api, previous=None):
     # Resolve against the actual UE parent. Incoming VT/template choices must
     # not require an artist's existing shader to expose different parameters.
     parameters = api.base_material_parameters(obj)
+    switches = {str(name) for name in api.MEL.get_static_switch_parameter_names(obj)} if hasattr(api.MEL, 'get_static_switch_parameter_names') else set()
+    vt_switch = next((name for name in ('Use VT', 'IS_VT') if name in switches), None)
+    use_vt = api.MEL.get_material_instance_static_switch_parameter_value(obj, vt_switch) if vt_switch else None
     for channel, aliases in {'ShadingMask': ['Shading Mask_VT', 'Shading Mask'],
                              'D': ['Diffuse_VT', 'Diffuse', 'VT_DiffuseColor'],
                              'N': ['Normal_VT', 'Normal'], 'ORM': ['ORM_VT', 'ORM'],
@@ -48,14 +51,18 @@ def missing_texture_bindings(obj, entry, api, previous=None):
                              'E': ['Emissive_VT', 'Emissive_Tex_VT', 'VT_Emissive', 'Emissive', 'IrisEmissiveColorTex']}.items():
         if channel not in parameters:
             matches = [name for name in aliases if name in available]
+            if len(matches) > 1 and use_vt is not None:
+                matches = [name for name in matches if ('VT' in name) == use_vt]
             if len(matches) == 1:
                 parameters[channel] = matches[0]
     result = {}
     approved = entry.get('confirmedTextureAdditions', {})
-    handled = (api.receipt(obj, previous or {}) if approved else {}).get('confirmedTextureAdditions', {})
+    saved = api.receipt(obj, previous or {}) if hasattr(api, 'receipt') else {}
+    handled = saved.get('confirmedTextureAdditions', {})
     for channel, key in entry.get('textures', {}).items():
         parameter = parameters.get(channel)
-        confirmed = bool(approved.get(channel) and handled.get(channel) != approved[channel])
+        new_channel = bool(not approved.get(channel) and saved.get('key') and 'textures' in saved and channel not in saved['textures'])
+        confirmed = bool(approved.get(channel) and handled.get(channel) != approved[channel] or new_channel)
         if confirmed and parameter not in available:
             raise RuntimeError('当前 UE 材质未提供新增贴图参数：' + channel)
         if parameter in available and (confirmed or not api.MEL.get_material_instance_texture_parameter_value(obj, parameter)):

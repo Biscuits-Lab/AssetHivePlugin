@@ -9,6 +9,22 @@ import assethive_auto_association as automatic
 
 
 class ExistingMaterialTests(unittest.TestCase):
+    def test_dual_vt_parent_selects_current_sampler_and_new_channel_applies_once(self):
+        class Material: pass
+        for use_vt in (True, False):
+            saved={'key':'owner:material','textures':{'D':'diffuse'}}
+            api=types.SimpleNamespace(unreal=types.SimpleNamespace(MaterialInstanceConstant=Material),
+                receipt=lambda *args:saved,base_material_parameters=lambda obj:{},
+                MEL=types.SimpleNamespace(get_texture_parameter_names=lambda obj:['Emissive_VT','Emissive'],
+                    get_static_switch_parameter_names=lambda obj:['Use VT','IS_VT'],
+                    get_material_instance_static_switch_parameter_value=lambda obj,name:use_vt if name=='Use VT' else not use_vt,
+                    get_material_instance_texture_parameter_value=lambda *args:object()))
+            entry={'textures':{'E':'new_emissive'}}
+            binding=module.missing_texture_bindings(Material(),entry,api)
+            self.assertEqual(binding,{'E':{'key':'new_emissive','parameter':'Emissive_VT' if use_vt else 'Emissive','confirmed':True}})
+            saved['textures']['E']='new_emissive'
+            self.assertEqual(module.missing_texture_bindings(Material(),entry,api),{})
+
     def test_confirmed_shared_emissive_applies_once_and_preserves_other_artist_settings(self):
         class Material: pass
         obj=Material(); old=object(); new=object(); values={'Diffuse_VT':old,'Emissive_VT':old}
