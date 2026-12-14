@@ -2,7 +2,13 @@
 
 Download the plugin from [Releases](https://github.com/Biscuits-Lab/AssetHivePlugin/releases).
 
-The current source version is **1.2.14**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
+The current source version is **1.2.25**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
+
+## 1.2.25
+
+- Apply confirmed new shared texture channels once, respect the active VT setting, and preserve subsequent material adjustments.
+- Reuse Nanite Foliage assemblies across variants and avoid unnecessary physics assets.
+- Import HDRI assets into the environment HDRI directory.
 
 ## 1.2.14
 
