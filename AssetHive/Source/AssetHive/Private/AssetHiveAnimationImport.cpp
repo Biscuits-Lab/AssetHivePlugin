@@ -23,6 +23,8 @@
 #include "Misc/ScopeExit.h"
 #include "Misc/SecureHash.h"
 #include "UObject/Package.h"
+#include "UObject/MetaData.h"
+#include "Serialization/JsonSerializer.h"
 #include "UObject/SavePackage.h"
 #include "UObject/StrongObjectPtr.h"
 
@@ -115,6 +117,19 @@ namespace
         }
         if (!BoneSettings || !BoneSettings->AreSettingsValid() || !CurveSettings || !CurveSettings->AreSettingsValid())
             return Fail(TEXT("UE 默认压缩设置也不可用，未导入，请检查引擎内容"));
+        const TSharedPtr<FJsonObject>* Provenance = nullptr;
+        FString ExpectedProvenanceMd5;
+        FString ExpectedRegistrationId;
+        const bool bHasProvenance = Entry->TryGetObjectField(TEXT("animationProvenance"), Provenance) && Provenance && Provenance->IsValid();
+        if (bHasProvenance)
+        {
+            (*Provenance)->TryGetStringField(TEXT("sourceMd5"), ExpectedProvenanceMd5);
+            (*Provenance)->TryGetStringField(TEXT("registrationId"), ExpectedRegistrationId);
+            if (ExpectedProvenanceMd5.Len() != 32 || ExpectedRegistrationId.IsEmpty())
+                return Fail(TEXT("Hive 动画来源记录格式无效，请重新归档后发送"));
+            if (!ExpectedProvenanceMd5.Equals(LexToString(FMD5Hash::HashFile(*Source)), ESearchCase::IgnoreCase))
+                return Fail(TEXT("Hive 归档后 FBX 已改变，请重新归档后发送"));
+        }
         if (bValidateOnly)
         {
             Result->SetStringField(TEXT("status"), TEXT("ready"));
@@ -220,6 +235,23 @@ namespace
             return Fail(TEXT("动画已读取，但 UE 动画压缩失败；请检查目标工程的动画压缩设置和 Output Log"));
         Animation->MarkPackageDirty();
         UPackage* Package = Animation->GetOutermost();
+        if (bHasProvenance)
+        {
+            const bool bImportedHashMatches = Animation->AssetImportData
+                && Animation->AssetImportData->GetSourceData().SourceFiles.Num() == 1
+                && LexToString(Animation->AssetImportData->GetSourceData().SourceFiles[0].FileHash).Equals(ExpectedProvenanceMd5, ESearchCase::IgnoreCase);
+            if (!bImportedHashMatches || !ExpectedProvenanceMd5.Equals(LexToString(FMD5Hash::HashFile(*Source)), ESearchCase::IgnoreCase))
+                return Fail(TEXT("UE 实际导入的 FBX 指纹与 Hive 归档版本不一致，请重新归档后发送"));
+            FString Serialized;
+            FJsonSerializer::Serialize(Provenance->ToSharedRef(), TJsonWriterFactory<>::Create(&Serialized));
+            Package->GetMetaData().SetValue(Animation, TEXT("AssetHive.AnimationProvenance"), *Serialized);
+            Result->SetStringField(TEXT("animationRegistrationId"), ExpectedRegistrationId);
+        }
+        else
+        {
+            // 旧客户端可继续导入，但不能继承已有资产的有效来源资格。
+            Package->GetMetaData().RemoveValue(Animation, TEXT("AssetHive.AnimationProvenance"));
+        }
         const FString Filename = FPackageName::LongPackageNameToFilename(Package->GetName(), FPackageName::GetAssetPackageExtension());
         IFileManager::Get().MakeDirectory(*FPaths::GetPath(Filename), true);
         FSavePackageArgs SaveArgs;

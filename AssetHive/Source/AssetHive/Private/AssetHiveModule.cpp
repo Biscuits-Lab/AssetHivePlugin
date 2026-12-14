@@ -124,6 +124,7 @@ void FAssetHiveModule::OnTCPMessageReceived(const FString& Message)
                                                  MakeShared<FJsonValueString>(TEXT("characterLinkOnlyV2")),
                                                  MakeShared<FJsonValueString>(TEXT("characterUpgradeV1")),
                                                  MakeShared<FJsonValueString>(TEXT("characterAnimationV1")),
+												 MakeShared<FJsonValueString>(TEXT("animationProvenanceV1")),
                                                  MakeShared<FJsonValueString>(TEXT("characterAnimationInspectV1")),
                                                  MakeShared<FJsonValueString>(TEXT("atlasTextureOnly"))});
         Info->SetNumberField(TEXT("protocolVersion"), 2);
