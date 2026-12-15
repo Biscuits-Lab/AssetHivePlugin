@@ -1177,6 +1177,9 @@ def inspect(job):
     from types import SimpleNamespace
     import assethive_association_sync as association_rules
     association_api = SimpleNamespace(**globals())
+    if job.get('removalOnly'):
+        import assethive_resource_removals
+        return assethive_resource_removals.inspect(job, [], read_registry(), association_api)
     import assethive_existing_materials as existing_materials
     preserve_materials = bool(job.get('preserveExistingMaterials') and not job.get('associationSync'))
     normalize_character_lod_policy(job)
@@ -1591,6 +1594,9 @@ def inspect(job):
                 rows.append({'assetId': suit['assetId'], 'key': key, 'name': previous.get('name', key),
                              'action': 'retained', 'status': 'unchanged', 'path': previous.get('path', ''),
                              'message': '未包含在本次发送中，UE 保留'})
+    if job.get('removals'):
+        import assethive_resource_removals
+        return assethive_resource_removals.inspect(job, rows, records, association_api)
     return {'entries': rows, 'inspectToken': digest(rows)}
 
 
@@ -2107,6 +2113,11 @@ def apply_job(job):
     timings = {'inspectMs': round((time.perf_counter() - started) * 1000), 'hashMs': 0, 'importMs': 0, 'textureSettingsMs': 0, 'saveMs': 0, 'registryMs': 0}
     if checked['inspectToken'] != job.get('inspectToken'):
         raise RuntimeError('UE 状态在检查后变化，请重新检查')
+    removal_rows = [row for row in checked['entries'] if row['action'] == 'removeUE' and row['status'] == 'ready']
+    if any(job.get('decisions', {}).get(row['key']) not in ('deleteUE', 'skip') for row in removal_rows):
+        raise RuntimeError('尚未确认 UE 删除清单，未开始发送。')
+    unbinding_materials = {b['key'] for row in removal_rows for b in row['removalBindings']}
+    removal_keys = {item['key'] for item in job.get('removals', [])}
     if any(row['status'] == 'confirmation' and job.get('decisions', {}).get(row['key']) != 'skip' for row in checked['entries']):
         raise RuntimeError('骨架修改尚未确认，未开始发送。')
     import assethive_skeleton_policy
@@ -2114,7 +2125,7 @@ def apply_job(job):
                                              if job.get('decisions', {}).get(entry['key']) != 'skip'
                                              and entry.get('skeletonImportRequired') is not False])
     if any(row['action'] not in ('unchanged', 'retained') and job.get('decisions', {}).get(row['key']) != 'skip'
-           and row['status'] != 'blocked' for row in checked['entries']):
+           and row['status'] not in ('blocked', 'protected') for row in checked['entries']):
         issue = source_control_issue()
         if issue:
             raise RuntimeError(issue)
@@ -2150,7 +2161,7 @@ def apply_job(job):
                 current_item += 1
                 progress.enter_progress_frame(1, progress_label + ' %d/%d' % (current_item, pending_count))
             key = row['key']
-            if row['action'] == 'retained':
+            if row['action'] in ('retained', 'removeUE'):
                 continue
             entry = by_key[key]
             decision = decisions.get(key, '')
@@ -2347,6 +2358,12 @@ def apply_job(job):
                 if entry['kind'] == 'material':
                     saved['appliedMaterial'] = (receipt(obj, records.get(key)).get('appliedMaterial', {})
                                                 if row.get('preserveExistingMaterial') else current_material_values(obj, entry))
+                    if removal_keys and row.get('preserveExistingMaterial'):
+                        # A simultaneous addition may save the instance before
+                        # removal. Keep the old binding proof until unbind saves.
+                        old = records.get(key, {}).get('textures', {})
+                        saved['textures'] = {**{slot: dep for slot, dep in old.items() if dep in removal_keys},
+                                             **saved.get('textures', {})}
                     saved['materialBindingVersion'] = 1
                 if row['action'] != 'unchanged':
                     stage = time.perf_counter()
@@ -2416,7 +2433,7 @@ def apply_job(job):
                     next_record.update(preservedMaterialOwner=row.get('preservedMaterialOwner') or records[key]['preservedMaterialOwner'], linkOnly=True, pathOnly=True)
                 if records.get(key, {}).get('linkRevision'):
                     next_record['linkRevision'] = records[key]['linkRevision']
-                if row['action'] == 'unchanged' and records.get(key, {}).get('linkOnly'):
+                if row['action'] == 'unchanged' and (records.get(key, {}).get('linkOnly') or key in unbinding_materials):
                     next_record = records[key]
                 if row.get('sharedMeshOwner'):
                     next_record = {**next_record, 'sharedMeshOwner': row['sharedMeshOwner'],
@@ -2435,6 +2452,10 @@ def apply_job(job):
                 unreal.log_error('AssetHive Suit: ' + traceback.format_exc())
     checked['entries'].extend(supplemental_rows)
     ensure_job_saved(checked['entries'], resolved, by_key)
+    if removal_rows:
+        from types import SimpleNamespace
+        import assethive_resource_removals
+        assethive_resource_removals.apply(job, checked['entries'], records, SimpleNamespace(**globals()))
     # Old Blockout materials remain for manual cleanup; never scan/delete them here.
     timings['totalMs'] = round((time.perf_counter() - started) * 1000)
     checked['timings'] = timings
@@ -2453,6 +2474,7 @@ def suit_status(job):
         capabilities.append('characterPerModelStagesV1')
         capabilities.append('characterPreserveMaterialsV1')
         capabilities.append('characterSharedTextureAdditionsV1')
+        capabilities.append('characterResourceRemovalsV1')
         return {'entries': [], 'capabilities': capabilities}
     if job.get('materialStageProbe'):
         from types import SimpleNamespace

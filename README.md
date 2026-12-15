@@ -2,7 +2,13 @@
 
 Download the plugin from [Releases](https://github.com/Biscuits-Lab/AssetHivePlugin/releases).
 
-The current source version is **1.2.26**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
+The current source version is **1.2.27**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
+
+## 1.2.27
+
+- Preview UE removals in AssetHive 2.3.34 before confirming a character send or permanent package deletion.
+- Clear matching material overrides and disable the emissive switch when the corresponding texture is removed.
+- Keep shared, externally referenced or unverified assets and show the reason in the checklist.
 
 ## 1.2.26
 
