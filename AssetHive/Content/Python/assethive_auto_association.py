@@ -42,10 +42,8 @@ def prepare(job, api):
 
 
 def recover_status(records, snapshot, api):
-    """Lightweight startup repair, using native identity/path evidence only."""
-    import assethive_link_only as store
-    links = store.read_links()
-    selected, changed = {}, False
+    """Lightweight read-only startup lookup, using native identity/path evidence without modifying or checking out Links.json."""
+    selected = {}
     for key, value in records.items():
         matches = [row for row in snapshot['assets'] if row['key'] == key]
         known = next((row for row in snapshot['assets'] if api.same_ue_package(row['path'], value.get('path'))
@@ -55,15 +53,4 @@ def recover_status(records, snapshot, api):
         if not chosen:
             continue
         selected[key] = chosen['path']
-        linked = links.get(key, {})
-        if linked.get('linkRevision') and api.same_ue_package(linked.get('path'), chosen['path']):
-            continue
-        path = chosen['path'].split('.', 1)[0]
-        links[key] = {**value, 'key': key, 'path': chosen['path'], 'targetPath': path,
-                      'associationExistingPath': path,
-                      'associationCanonicalPath': value.get('associationCanonicalPath') or value.get('targetPath') or path,
-                      'linkOnly': True, 'pathOnly': True, 'linkRevision': uuid.uuid4().hex}
-        changed = True
-    if changed:
-        store.write_links(links)
     return selected

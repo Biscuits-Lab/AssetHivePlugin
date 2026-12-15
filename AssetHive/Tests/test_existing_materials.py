@@ -116,9 +116,8 @@ class ExistingMaterialTests(unittest.TestCase):
         with patch.object(store,'read_links',return_value=links), patch.object(store,'write_links') as writer:
             found=automatic.recover_status(records,snapshot,api)
             self.assertEqual(found,{'one':'/Game/Original.Original','two':'/Game/Moved.Moved'})
-            writer.assert_called_once()
-            self.assertNotIn('three',links)
-            writer.reset_mock();automatic.recover_status(records,snapshot,api);writer.assert_not_called()
+            writer.assert_not_called()
+            self.assertEqual(links,{})
 
     def test_auto_association_keeps_good_matches_when_another_is_ambiguous_and_never_claims_source_equal(self):
         import assethive_link_only as store
