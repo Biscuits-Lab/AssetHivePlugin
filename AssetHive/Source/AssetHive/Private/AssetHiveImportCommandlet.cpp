@@ -57,6 +57,9 @@
 #include "UObject/Package.h"
 #include "UObject/UObjectHash.h"
 #include "UObject/UObjectIterator.h"
+#if PLATFORM_WINDOWS
+#include <filesystem>
+#endif
 #include <type_traits>
 
 template <typename T, typename = void>
@@ -6983,6 +6986,53 @@ static FString ResolveModelVariantKey(
   return NormalizeModelVariantKey(FString::FromInt(FMath::Max(1, FallbackVariantNumber)));
 }
 
+// 旧客户端可能同时发送映射盘路径和 UNC 路径。只对同名同变体的候选查询文件标识，
+// 避免为一般的批量导入逐个增加网络请求。无法确认时保留原文件。
+static bool IsSameAssetHiveModelFile(const FString &Left, const FString &Right) {
+  if (Left.Equals(Right, ESearchCase::CaseSensitive)) {
+    return true;
+  }
+#if PLATFORM_WINDOWS
+  std::error_code Error;
+  return std::filesystem::equivalent(std::filesystem::path(*Left),
+                                     std::filesystem::path(*Right), Error) && !Error;
+#else
+  return false;
+#endif
+}
+
+static TArray<FString> CollectUniqueModelFiles(
+    const TArray<TSharedPtr<FJsonValue>> &Files,
+    const TMap<FString, FString> &ExplicitVariantByFile) {
+  TArray<FString> Result;
+  TMap<FString, TArray<FString>> Candidates;
+  for (const TSharedPtr<FJsonValue> &Value : Files) {
+    if (!Value.IsValid() || Value->Type != EJson::String) {
+      continue;
+    }
+    const FString Source = Value->AsString();
+    if (!FPaths::FileExists(Source)) {
+      UE_LOG(LogTemp, Warning, TEXT("Source file missing: %s"), *Source);
+      continue;
+    }
+    if (FPaths::GetExtension(Source).Equals(TEXT("abc"), ESearchCase::IgnoreCase)) {
+      continue;
+    }
+    const FString Variant = ResolveModelVariantKey(Source, ExplicitVariantByFile, 1);
+    const FString Key = Variant + TEXT("/") + FPaths::GetCleanFilename(NormalizeModelSourceKey(Source));
+    TArray<FString> &Seen = Candidates.FindOrAdd(Key);
+    if (Seen.ContainsByPredicate([&Source](const FString &Other) {
+          return IsSameAssetHiveModelFile(Other, Source);
+        })) {
+      UE_LOG(LogTemp, Display, TEXT("AssetHive: skipped duplicate model path %s"), *Source);
+      continue;
+    }
+    Seen.Add(Source);
+    Result.Add(Source);
+  }
+  return Result;
+}
+
 // Grass/Bush 有两种导出方式（软件侧导出面板选择）：OPAQUE 版本 = 裁切模型 +
 // Opaque 材质、不带 LOD；LOD 版本 = 原始 Masked 模型 + 该变体自己的 LOD 链。
 // 这里读取 LOD 版本的目标 LOD 列表（lod 已是目标序号 1..N）。
@@ -9514,6 +9564,7 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
         }
       }
 
+      const TArray<FString> UniqueFiles = CollectUniqueModelFiles(*ModelFiles, ExplicitVariantByFile);
       const bool bNumberSinglePlant = bThirdPartyPlant || bFbxPlantModels || bHasExplicitModelVariants;
       bool bHandledModelImport = false;
       if (AssetType == TEXT("3dplant")) {
@@ -9524,19 +9575,7 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
         };
 
         TArray<FPlantModelEntry> PlantModels;
-        for (const TSharedPtr<FJsonValue> &FileValue : *ModelFiles) {
-          if (!FileValue.IsValid() || FileValue->Type != EJson::String) {
-            continue;
-          }
-          const FString SourceFile = FileValue->AsString();
-          if (!FPaths::FileExists(SourceFile)) {
-            UE_LOG(LogTemp, Warning, TEXT("Source file missing: %s"),
-                   *SourceFile);
-            continue;
-          }
-          if (FPaths::GetExtension(SourceFile).ToLower() == TEXT("abc")) {
-            continue;
-          }
+        for (const FString &SourceFile : UniqueFiles) {
           const FString VariantKey = ResolveModelVariantKey(
               SourceFile, ExplicitVariantByFile, PlantModels.Num() + 1);
           FString ParsedVariantKey = VariantKey;
@@ -9605,34 +9644,9 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
       }
 
       if (!bHandledModelImport) {
-        int32 ValidModelCount = 0;
-        for (const TSharedPtr<FJsonValue> &FileValue : *ModelFiles) {
-          if (!FileValue.IsValid() || FileValue->Type != EJson::String) {
-            continue;
-          }
-          const FString SourceFile = FileValue->AsString();
-          if (!FPaths::FileExists(SourceFile)) {
-            continue;
-          }
-          if (FPaths::GetExtension(SourceFile).ToLower() == TEXT("abc")) {
-            continue;
-          }
-          ValidModelCount += 1;
-        }
+        const int32 ValidModelCount = UniqueFiles.Num();
         int32 ImportedModelIndex = 0;
-        for (const TSharedPtr<FJsonValue> &FileValue : *ModelFiles) {
-          if (!FileValue.IsValid() || FileValue->Type != EJson::String) {
-            continue;
-          }
-          const FString SourceFile = FileValue->AsString();
-          if (!FPaths::FileExists(SourceFile)) {
-            UE_LOG(LogTemp, Warning, TEXT("Source file missing: %s"),
-                   *SourceFile);
-            continue;
-          }
-          if (FPaths::GetExtension(SourceFile).ToLower() == TEXT("abc")) {
-            continue;
-          }
+        for (const FString &SourceFile : UniqueFiles) {
           FString ModelAssetName;
           const FString VariantKey = ResolveModelVariantKey(
               SourceFile, ExplicitVariantByFile, ImportedModelIndex + 1);
@@ -12057,6 +12071,33 @@ bool FAssetHiveMaskMip0DensityTest::RunTest(const FString& Parameters) {
   if (!TestTrue(TEXT("Rebuild and measure again"), AssetHiveMaskMaterials::MeasureTiling(Config, {Mesh}, {}, 1, 1, Error))) return false;
   TestTrue(TEXT("Rebuilt 512px Mip0 X preserves 768 px/m"), FMath::IsNearlyEqual(Config.Layers[TEXT("R")].Tiling.R, 1.5f));
   TestTrue(TEXT("Rebuilt 256px Mip0 Y preserves 768 px/m"), FMath::IsNearlyEqual(Config.Layers[TEXT("R")].Tiling.G, 3.0f));
+  return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetHiveUniqueModelFilesTest,
+    "AssetHive.Import.UniqueModelFiles",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FAssetHiveUniqueModelFilesTest::RunTest(const FString &Parameters) {
+  const FString Root = FPaths::ProjectSavedDir() / TEXT("AssetHiveModelTest") /
+                       FGuid::NewGuid().ToString(EGuidFormats::Digits);
+  const FString First = Root / TEXT("A/Wall.fbx");
+  const FString Second = Root / TEXT("B/Wall.fbx");
+  const FString Lod = Root / TEXT("A/Wall_LOD1.fbx");
+  ON_SCOPE_EXIT { IFileManager::Get().DeleteDirectory(*Root, false, true); };
+  TArray<TSharedPtr<FJsonValue>> Files;
+  TMap<FString, FString> Variants;
+  for (const FString &File : {First, Second, Lod}) {
+    IFileManager::Get().MakeDirectory(*FPaths::GetPath(File), true);
+    if (!TestTrue(TEXT("创建测试模型路径"), FFileHelper::SaveStringToFile(TEXT("test"), *File))) {
+      return false;
+    }
+    Variants.Add(NormalizeModelSourceKey(File), TEXT("01"));
+    Files.Add(MakeShared<FJsonValueString>(File));
+  }
+  Files.Add(MakeShared<FJsonValueString>(First));
+  const auto Unique = CollectUniqueModelFiles(Files, Variants);
+  TestTrue(TEXT("相同文件只保留首次，同名独立文件和 LOD 均保留原顺序"),
+           Unique == TArray<FString>({First, Second, Lod}));
   return true;
 }
 
