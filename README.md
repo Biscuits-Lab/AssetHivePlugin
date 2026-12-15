@@ -2,7 +2,12 @@
 
 Download the plugin from [Releases](https://github.com/Biscuits-Lab/AssetHivePlugin/releases).
 
-The current source version is **1.2.25**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
+The current source version is **1.2.26**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
+
+## 1.2.26
+
+- Declare the `animationProvenanceV1` capability for AssetHive 2.3.31 animation exports.
+- Validate the animation provenance payload and source FBX MD5 before import, verify `AssetImportData` hash after import, and persist `AssetHive.AnimationProvenance` into `.uasset` package metadata.
 
 ## 1.2.25
 
