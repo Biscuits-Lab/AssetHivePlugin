@@ -1,6 +1,7 @@
 """无需编辑器：验证材质组与纹理各自的跨变体共享归属。"""
 import importlib.util
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -12,6 +13,10 @@ spec.loader.exec_module(module)
 
 
 class NaniteFoliageLayoutTests(unittest.TestCase):
+    def setUp(self):
+        # 单跑时也要能加载导入器的 Assembly 模块，不依赖其他用例先修改搜索路径。
+        self.enterContext(patch.object(sys, "path", [str(Path(module.__file__).parent), *sys.path]))
+
     def test_failed_native_proxy_import_restores_route_and_existing_import_data(self):
         class Properties:
             def __init__(self, **_kwargs): self.values = {}
@@ -49,7 +54,8 @@ class NaniteFoliageLayoutTests(unittest.TestCase):
             collision = Path(directory) / 'UCX_Tree_01.fbx'; collision.write_text('fixture')
             variant = {'name': 'Tree_01', 'file': str(source), 'windFile': str(source), 'collisionProxyFile': str(collision),
                        'assembly': True, 'materials': [{'name': 'Leaf', 'key': 'g'}]}
-            asset = {'name': 'Tree', 'naniteFoliage': {'version': 1, 'variants': [variant], 'groups': [{'key': 'g'}]}}
+            group = {'key': 'g', 'textures': {'UV2AO': str(source)}, 'uv2ao': {'uvIndex': 2, 'channel': 'r'}}
+            asset = {'name': 'Tree', 'naniteFoliage': {'version': 1, 'variants': [variant], 'groups': [group]}}
             for exists, policy, enabled in [(True, ['mesh'], True), (True, ['texture'], True),
                                              (False, [], True), (True, ['mesh'], False)]:
                 unreal = SimpleNamespace(EditorAssetLibrary=SimpleNamespace(does_asset_exist=lambda _: exists),
@@ -342,7 +348,9 @@ class NaniteFoliageLayoutTests(unittest.TestCase):
                 return "/Game/Test/MI/Tree.Tree"
         parent, material = Material(), Material()
         editing = Mock()
-        editing.get_texture_parameter_names.return_value = []
+        editing.get_texture_parameter_names.return_value = ["WholePlantAO"]
+        texture = Mock()
+        editing.get_material_instance_texture_parameter_value.return_value = texture
         mesh = Mock()
         mesh.get_path_name.return_value = "/Game/Test/Tree_01/SKM/SK_Env_Foliage_Tree_01"
         with tempfile.TemporaryDirectory() as directory:
@@ -350,7 +358,8 @@ class NaniteFoliageLayoutTests(unittest.TestCase):
             source.write_text("fixture", encoding="utf-8")
             variant = {"name": "Tree_01", "file": str(source), "windFile": str(source), "assembly": True,
                        "materials": [{"name": "Mesh_Mat", "key": "g"}]}
-            asset = {"name": "Tree", "naniteFoliage": {"version": 1, "variants": [variant], "groups": [{"key": "g", "role": "trunk", "textures": {}}]}}
+            group = {"key": "g", "role": "trunk", "textures": {"UV2AO": str(source)}, "uv2ao": {"uvIndex": 2, "channel": "r"}}
+            asset = {"name": "Tree", "naniteFoliage": {"version": 1, "variants": [variant], "groups": [group]}}
             unreal = SimpleNamespace(MaterialInstanceConstant=Material, MaterialEditingLibrary=editing,
                 load_asset=lambda value: parent if value in module.PARENTS.values() else material,
                 EditorAssetLibrary=SimpleNamespace(does_asset_exist=lambda _: True),
@@ -358,7 +367,8 @@ class NaniteFoliageLayoutTests(unittest.TestCase):
                 ZionAssetHiveFoliageLibrary=SimpleNamespace(apply_wind_data=lambda *_: ""))
             for policy in [[], ["texture"], ["mesh"], ["mesh", "texture"], ["material"]]:
                 with self.subTest(policy=policy), patch.dict("sys.modules", {"unreal": unreal}), \
-                        patch.object(module, "resource_layout", return_value={"g": {"material": "/Game/Test/MI/Tree", "textures": {}}}), \
+                        patch.object(module, "resource_layout", return_value={"g": {"material": "/Game/Test/MI/Tree", "textures": {"UV2AO": "/Game/Test/T_AO"}}}), \
+                        patch.object(module, "import_texture", return_value=texture), \
                         patch.object(module, "import_variant", return_value=(mesh, [mesh])) as import_mesh, \
                         patch.object(module, "save_asset") as save, patch.object(module, "cleanup_staging"), patch.object(module, "migrate_legacy_names"):
                     asset["meshOverwritePolicy"] = policy

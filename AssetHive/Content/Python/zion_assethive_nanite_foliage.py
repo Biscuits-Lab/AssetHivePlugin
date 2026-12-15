@@ -287,6 +287,7 @@ def import_collision_proxy(variant, folder):
         options.set_editor_property(key, value)
     data = options.get_editor_property("static_mesh_import_data")
     for key, value in dict(combine_meshes=True, auto_generate_collision=False, build_nanite=False, remove_degenerates=False,
+                           one_convex_hull_per_ucx=True,
                            generate_lightmap_u_vs=False, import_mesh_lo_ds=False).items():
         data.set_editor_property(key, value)
     task = unreal.AssetImportTask()
@@ -307,7 +308,7 @@ def import_collision_proxy(variant, folder):
         # stored import data. Install the explicit proxy options on the asset too.
         proxy_import_data = unreal.FbxStaticMeshImportData(outer=existing)
         for key in ("combine_meshes", "auto_generate_collision", "build_nanite", "remove_degenerates",
-                    "generate_lightmap_u_vs", "import_mesh_lo_ds"):
+                    "one_convex_hull_per_ucx", "generate_lightmap_u_vs", "import_mesh_lo_ds"):
             proxy_import_data.set_editor_property(key, data.get_editor_property(key))
         proxy_import_data.scripted_add_filename(str(source), 0, "")
         existing.set_editor_property("asset_import_data", proxy_import_data)
@@ -336,7 +337,19 @@ def import_collision_proxy(variant, folder):
     body = proxy.get_editor_property("body_setup")
     if not body:
         raise RuntimeError(f"碰撞替代网格没有 BodySetup：{source}")
-    body.set_editor_property("collision_trace_flag", unreal.CollisionTraceFlag.CTF_USE_COMPLEX_AS_SIMPLE)
+    editor = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem) or unreal.StaticMeshEditorSubsystem()
+    # 分段 UCX 已按枝杈贴合，保留各凸包。只有纯代理面才用复杂碰撞。
+    if editor.get_convex_collision_count(proxy) > 0:
+        for section in range(proxy.get_num_sections(0)):
+            editor.enable_section_collision(proxy, True, 0, section)
+        body.set_editor_property("collision_trace_flag", unreal.CollisionTraceFlag.CTF_USE_SIMPLE_AND_COMPLEX)
+        settings = editor.get_nanite_settings(proxy)
+        settings.enabled = True
+        settings.fallback_relative_error = 0.0
+        settings.fallback_percent_triangles = 1.0
+        editor.set_nanite_settings(proxy, settings, True)
+    else:
+        body.set_editor_property("collision_trace_flag", unreal.CollisionTraceFlag.CTF_USE_COMPLEX_AS_SIMPLE)
     save_asset(proxy)
     return proxy
 
@@ -469,6 +482,10 @@ def prepare_materials(asset, folder, force_groups):
                 parameter = texture_parameter(slot)
                 unreal.MaterialEditingLibrary.set_material_instance_texture_parameter_value(material, parameter, texture)
             unreal.MaterialEditingLibrary.update_material_instance(material)
+            if "UV2AO" in textures:
+                bound = unreal.MaterialEditingLibrary.get_material_instance_texture_parameter_value(material, "WholePlantAO")
+                if not bound or bound != textures["UV2AO"]:
+                    raise RuntimeError(f"WholePlantAO 绑定失败：{material_path}")
             save_asset(material)
             updated_materials.append(material)
         output[key] = material or parent
@@ -617,6 +634,17 @@ def enable_foliage_voxels(objects, primary):
         obj.set_editor_property("nanite_settings", settings)
 
 
+def validate_whole_plant_ao(manifest):
+    """在重命名或写包前拦截缺少整株 AO 的旧任务。"""
+    for group in manifest["groups"]:
+        image = group.get("textures", {}).get("UV2AO")
+        sampling = group.get("uv2ao") or {}
+        if not image or not Path(image).is_file() or not Path(image).stat().st_size:
+            raise ValueError(f"{group.get('name', '')} 缺少 WholePlantAO 纹理")
+        if sampling.get("uvIndex") != 2 or sampling.get("channel") != "r":
+            raise ValueError(f"{group.get('name', '')} 的 WholePlantAO 必须使用 UV 索引 2 和 R 通道")
+
+
 def run_job(job):
     import unreal
     if not hasattr(unreal, "ZionAssetHiveFoliageLibrary"):
@@ -629,6 +657,7 @@ def run_job(job):
     manifest = asset["naniteFoliage"]
     if manifest.get("version") != 1 or not manifest.get("variants") or not manifest.get("groups"):
         raise ValueError("Nanite Foliage 清单无效")
+    validate_whole_plant_ao(manifest)
     targets = overwrite_targets(asset.get("meshOverwritePolicy", "all"))
     for v in manifest["variants"]:
         for file in (v["file"], v["windFile"]):

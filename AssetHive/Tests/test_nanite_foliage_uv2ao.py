@@ -1,4 +1,4 @@
-"""验证 Nanite Foliage 可选整株 AO 的共享、覆盖及材质参数绑定。"""
+"""验证 Nanite Foliage 必填整株 AO 的共享、覆盖及材质参数绑定。"""
 import importlib.util
 from pathlib import Path
 import tempfile
@@ -11,7 +11,19 @@ nf = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(nf)
 
 
-class OptionalWholePlantAOTests(unittest.TestCase):
+class WholePlantAOTests(unittest.TestCase):
+    def test_manifest_requires_linear_red_from_uv2_for_every_material(self):
+        with tempfile.TemporaryDirectory() as directory:
+            atlas = Path(directory) / "AO.png"
+            group = {"textures": {"UV2AO": str(atlas)}, "uv2ao": {"uvIndex": 2, "channel": "r"}}
+            with self.assertRaisesRegex(ValueError, "WholePlantAO"):
+                nf.validate_whole_plant_ao({"groups": [group]})
+            atlas.write_bytes(b"atlas")
+            nf.validate_whole_plant_ao({"groups": [group]})
+            for bad in [{}, {"uvIndex": 1, "channel": "r"}, {"uvIndex": 2, "channel": "a"}]:
+                with self.assertRaisesRegex(ValueError, "WholePlantAO"):
+                    nf.validate_whole_plant_ao({"groups": [group, {**group, "uv2ao": bad}]})
+
     def test_shared_ao_has_one_texture_even_with_separate_material_groups(self):
         with tempfile.TemporaryDirectory() as directory:
             atlas = Path(directory) / "AO.png"
@@ -70,7 +82,7 @@ class OptionalWholePlantAOTests(unittest.TestCase):
         save.assert_not_called()
         api.load_asset.assert_called_once_with("/Game/Test/Expected")
 
-    def test_optional_ao_first_import_and_reimport_bind_explicit_parameter(self):
+    def test_preflighted_materials_only_bind_explicit_parameters(self):
         class Material:
             pass
         for has_ao in (False, True):
@@ -88,6 +100,7 @@ class OptionalWholePlantAOTests(unittest.TestCase):
                         return None if first else texture
                     editing = Mock()
                     editing.get_texture_parameter_names.return_value = ["WholePlantAO"] if has_ao else []
+                    editing.get_material_instance_texture_parameter_value.return_value = texture
                     assets = Mock()
                     assets.create_asset.return_value = material
                     api = SimpleNamespace(MaterialInstanceConstant=Material, MaterialInstanceConstantFactoryNew=object,
