@@ -10,6 +10,7 @@
 #include "Algo/Count.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetToolsModule.h"
+#include "ConvexDecompTool.h"
 #include "Dom/JsonObject.h"
 #include "Engine/StaticMesh.h"
 #include "EditorFramework/AssetImportData.h"
@@ -6329,25 +6330,109 @@ static bool ApplySyntheticSpeedTreeWind(UStaticMesh *StaticMesh, EPlantSynthetic
   return true;
 }
 
+// Nanite 的渲染 LOD0 可能已是简化后的回退网格。凸包只使用构建前的源数据。
+static const FMeshDescription *Get3DAssetCollisionSource(UStaticMesh &Mesh) {
+  const FMeshDescription *LOD0 =
+      Mesh.GetNumSourceModels() > 0 ? Mesh.GetMeshDescription(0) : nullptr;
+  if (LOD0 && GetMutableNaniteSettings(&Mesh)->bEnabled &&
+      Mesh.IsHiResMeshDescriptionValid()) {
+    const FMeshDescription *HiRes = Mesh.GetHiResMeshDescription();
+    // 与 UE Nanite 构建一致，高精度源的分区不能多于 LOD0。
+    if (HiRes && !HiRes->IsEmpty() &&
+        HiRes->PolygonGroups().Num() <= LOD0->PolygonGroups().Num()) {
+      return HiRes;
+    }
+  }
+  return LOD0;
+}
+
+static void Collect3DAssetCollisionGeometry(
+    const FMeshDescription &Source, const FMeshSectionInfoMap &Sections,
+    const FVector3f &BuildScale, TArray<FVector3f> &Vertices,
+    TArray<uint32> &Indices) {
+  const auto Positions = Source.GetVertexPositions();
+  Vertices.Reset(Source.Vertices().Num());
+  Indices.Reset(Source.Triangles().Num() * 3);
+  // 源顶点 ID 可不连续。仅收集启用碰撞的面所使用的点，避免其他分区扩大分解范围。
+  TArray<int32> Remap;
+  Remap.Init(INDEX_NONE, Source.Vertices().GetArraySize());
+  int32 SectionIndex = 0;
+  for (const FPolygonGroupID Group : Source.PolygonGroups().GetElementIDs()) {
+    if (!Sections.Get(0, SectionIndex++).bEnableCollision) {
+      continue;
+    }
+    for (const FTriangleID Triangle : Source.GetPolygonGroupTriangles(Group)) {
+      const auto Corners = Source.GetTriangleVertices(Triangle);
+      const FVector3f Points[] = {Positions[Corners[0]] * BuildScale,
+                                 Positions[Corners[1]] * BuildScale,
+                                 Positions[Corners[2]] * BuildScale};
+      if (Points[0].ContainsNaN() || Points[1].ContainsNaN() || Points[2].ContainsNaN() ||
+          FVector3f::CrossProduct(Points[1] - Points[0], Points[2] - Points[0]).IsZero()) {
+        continue;
+      }
+      for (int32 Corner = 0; Corner < 3; ++Corner) {
+        int32 &Index = Remap[Corners[Corner].GetValue()];
+        if (Index == INDEX_NONE) {
+          Index = Vertices.Add(Points[Corner]);
+        }
+        Indices.Add(static_cast<uint32>(Index));
+      }
+    }
+  }
+}
+
+static bool Generate3DAssetSourceCollision(UStaticMesh &Mesh) {
+  const FMeshDescription *Source = Get3DAssetCollisionSource(Mesh);
+  if (!Source || Source->IsEmpty()) {
+    return false;
+  }
+  const FVector BuildScale = Mesh.GetSourceModel(0).BuildSettings.BuildScale3D;
+  TArray<FVector3f> Vertices;
+  TArray<uint32> Indices;
+  Collect3DAssetCollisionGeometry(*Source, Mesh.GetSectionInfoMap(),
+                                  FVector3f(BuildScale), Vertices, Indices);
+  if (Indices.IsEmpty()) {
+    return false;
+  }
+  Mesh.CreateBodySetup();
+  UBodySetup *BodySetup = Mesh.GetBodySetup();
+  BodySetup->Modify();
+  BodySetup->RescaleSimpleCollision(BuildScale);
+  // 对齐静态网格编辑器 SConvexDecomposition 的默认值。
+  constexpr uint32 HullCount = 4;
+  constexpr int32 MaxHullVerts = 16;
+  constexpr uint32 HullPrecision = 100000;
+  DecomposeMeshToHulls(BodySetup, Vertices, Indices, HullCount, MaxHullVerts, HullPrecision);
+  if (BodySetup->AggGeom.ConvexElems.IsEmpty()) {
+    return false;
+  }
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 7
+  Mesh.bCustomizedCollision = true;
+#else
+  Mesh.SetCustomizedCollision(true);
+#endif
+  UE_LOG(LogTemp, Display,
+         TEXT("AssetHive: %s source collision: %d triangles, %d convex hulls"),
+         *Mesh.GetName(), Indices.Num() / 3, BodySetup->AggGeom.ConvexElems.Num());
+  return true;
+}
+
 static void Configure3DAssetCollision(UStaticMesh *StaticMesh) {
   if (!StaticMesh) {
     return;
   }
+  FStaticMeshCompilingManager::Get().FinishCompilation({StaticMesh});
   UBodySetup *BodySetup = StaticMesh->GetBodySetup();
   const bool bHasCollision =
       BodySetup && BodySetup->AggGeom.GetElementCount() > 0;
-  if (!bHasCollision && GEditor) {
-    if (UStaticMeshEditorSubsystem *Subsystem =
-            GEditor->GetEditorSubsystem<UStaticMeshEditorSubsystem>()) {
-      // 与静态网格编辑器 SConvexDecomposition 面板的默认值一致。
-      constexpr int32 TemporaryHullCount = 4;
-      constexpr int32 TemporaryHullMaxVerts = 16;
-      constexpr int32 TemporaryHullPrecision = 100000;
-      Subsystem->SetConvexDecompositionCollisions(
-          StaticMesh, TemporaryHullCount, TemporaryHullMaxVerts,
-          TemporaryHullPrecision);
-      BodySetup = StaticMesh->GetBodySetup();
+  if (!bHasCollision) {
+    if (Generate3DAssetSourceCollision(*StaticMesh)) {
+      StaticMesh->PostEditChange();
+    } else {
+      UE_LOG(LogTemp, Warning, TEXT("AssetHive: %s 原始网格未生成可用凸包"),
+             *StaticMesh->GetName());
     }
+    BodySetup = StaticMesh->GetBodySetup();
   }
   if (BodySetup) {
     BodySetup->DefaultInstance.SetCollisionProfileName(
@@ -13202,6 +13287,80 @@ bool FZionAssetHivePlantMaterialNameTest::RunTest(const FString &Parameters) {
     TestFalse(TEXT("没有 Wind 后缀"), OtherWind.Contains(TEXT("_Wind")));
     TestFalse(TEXT("没有 UV3 后缀"), OtherWind.Contains(TEXT("_UV3")));
   }
+  return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetHiveSourceCollisionTest,
+    "AssetHive.Import.SourceCollision",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FAssetHiveSourceCollisionTest::RunTest(const FString &Parameters) {
+  UStaticMesh *Mesh = NewObject<UStaticMesh>(GetTransientPackage(), NAME_None, RF_Transient);
+  FGCObjectScopeGuard Guard(Mesh);
+  Mesh->AddSourceModel();
+  Mesh->GetSourceModel(0).BuildSettings.BuildScale3D = FVector(2, 1, 1);
+  GetMutableNaniteSettings(Mesh)->bEnabled = true;
+  GetMutableNaniteSettings(Mesh)->KeepPercentTriangles = 0.01f;
+
+  // 不构建渲染数据，验证凸包输入完全来自源网格。远处三角形禁用碰撞。
+  FMeshDescription Source;
+  FStaticMeshAttributes Attributes(Source);
+  Attributes.Register();
+  auto Positions = Attributes.GetVertexPositions();
+  const FVertexID Unused = Source.CreateVertex();
+  const FPolygonGroupID Box = Source.CreatePolygonGroup();
+  const FPolygonGroupID Excluded = Source.CreatePolygonGroup();
+  auto AddVertex = [&](float X, float Y, float Z) {
+    const FVertexID ID = Source.CreateVertex();
+    Positions[ID] = FVector3f(X, Y, Z);
+    return Source.CreateVertexInstance(ID);
+  };
+  FVertexInstanceID V[8];
+  for (int32 I = 0; I < 8; ++I) {
+    V[I] = AddVertex((I & 1) ? 10.f : 0.f, (I & 2) ? 10.f : 0.f, (I & 4) ? 10.f : 0.f);
+  }
+  const int32 Faces[][3] = {
+      {0, 2, 3}, {0, 3, 1}, {4, 5, 7}, {4, 7, 6},
+      {0, 1, 5}, {0, 5, 4}, {2, 6, 7}, {2, 7, 3},
+      {0, 4, 6}, {0, 6, 2}, {1, 3, 7}, {1, 7, 5}};
+  for (const auto &Face : Faces) {
+    Source.CreateTriangle(Box, {V[Face[0]], V[Face[1]], V[Face[2]]});
+  }
+  Source.CreateTriangle(Excluded, {V[1], V[3], AddVertex(500.f, 0.f, 0.f)});
+  Source.DeleteVertex(Unused);
+  FMeshSectionInfo Info(1);
+  Info.bEnableCollision = false;
+  Mesh->GetSectionInfoMap().Set(0, 1, Info);
+  TArray<FVector3f> Vertices;
+  TArray<uint32> Indices;
+  Collect3DAssetCollisionGeometry(Source, Mesh->GetSectionInfoMap(),
+                                  FVector3f(2, 1, 1), Vertices, Indices);
+  TestEqual(TEXT("仅使用启用碰撞的八个点"), Vertices.Num(), 8);
+  TestEqual(TEXT("原始十二个三角形"), Indices.Num(), 36);
+  TestTrue(TEXT("构建缩放只应用一次"), Vertices.Contains(FVector3f(20, 10, 10)));
+  TestFalse(TEXT("稀疏顶点重映射有效"),
+            Indices.ContainsByPredicate([&](uint32 I) { return I >= uint32(Vertices.Num()); }));
+
+  const FMeshDescription *LOD0 = Mesh->CreateMeshDescription(0, MoveTemp(Source));
+  TestTrue(TEXT("未设置独立高精度源时使用原始 LOD0"),
+           Get3DAssetCollisionSource(*Mesh) == LOD0);
+  if (!TestTrue(TEXT("源网格生成凸包"), Generate3DAssetSourceCollision(*Mesh))) {
+    return false;
+  }
+  const auto &Hulls = Mesh->GetBodySetup()->AggGeom.ConvexElems;
+  TestTrue(TEXT("UE 默认最多四个凸包"), Hulls.Num() > 0 && Hulls.Num() <= 4);
+  for (const FKConvexElem &Hull : Hulls) {
+    TestTrue(TEXT("默认每个凸包最多十六个顶点"), Hull.VertexData.Num() <= 16);
+  }
+  const FMeshDescription *HiRes = Mesh->CreateHiResMeshDescription(*LOD0);
+  TestTrue(TEXT("优先使用有效 Nanite 高精度源"), Get3DAssetCollisionSource(*Mesh) == HiRes);
+
+  // 已经存在的简单碰撞应原样保留，不能再次分解并覆盖自定义凸包。
+  const FName CustomHullName(TEXT("UCX_AssetHive_SourceCollision_00"));
+  Mesh->GetBodySetup()->AggGeom.ConvexElems[0].SetName(CustomHullName);
+  Configure3DAssetCollision(Mesh);
+  const auto &Preserved = Mesh->GetBodySetup()->AggGeom.ConvexElems;
+  TestTrue(TEXT("保留已有自定义凸包"),
+           !Preserved.IsEmpty() && Preserved[0].GetName() == CustomHullName);
   return true;
 }
 

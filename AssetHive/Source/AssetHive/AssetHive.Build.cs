@@ -49,6 +49,7 @@ public class AssetHive : ModuleRules
             "ClothingSystemRuntimeCommon",
             "MeshReductionInterface",
             "MeshUtilitiesCommon",
+            "PhysicsUtilities",
             "StaticMeshEditor",
             "SkeletalMeshUtilitiesCommon",
             "TargetPlatform",
