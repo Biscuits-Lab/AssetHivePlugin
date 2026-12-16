@@ -405,20 +405,18 @@ def registry_path():
 
 
 def read_registry():
+    import assethive_link_only
     path = registry_path()
     records = {}
-    links = os.path.join(unreal.Paths.project_dir(), 'Config', 'AssetHive', 'Links.json')
     if os.path.isfile(path):
         with open(path, encoding='utf-8') as source:
             records.update(json.load(source))
-    if os.path.isfile(links):
-        with open(links, encoding='utf-8') as source:
-            for key, linked in json.load(source).items():
-                revision = linked.get('linkRevision') or digest(linked)
-                # A newly verified association supersedes old imports/UObject
-                # stamps. A later send consumes that revision and becomes current.
-                if records.get(key, {}).get('linkRevision') != revision:
-                    records[key] = {**linked, 'linkRevision': revision}
+    for key, linked in assethive_link_only.read_links().items():
+        revision = linked.get('linkRevision') or digest(linked)
+        # A newly verified association supersedes old imports/UObject
+        # stamps. A later send consumes that revision and becomes current.
+        if records.get(key, {}).get('linkRevision') != revision:
+            records[key] = {**linked, 'linkRevision': revision}
     # Bone arrays belong to this inspection, not the persistent identity receipt.
     # Old versions stored both full hierarchies on every mesh and rewrote them
     # after each imported resource. Drop only these derived validation fields.

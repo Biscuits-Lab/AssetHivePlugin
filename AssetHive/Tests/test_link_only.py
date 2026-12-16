@@ -37,61 +37,86 @@ class LinkOnlyTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, '无法无损'):
                     module.preserve_texture_export_pixels(task, png)
 
-    def test_python_source_control_checks_out_readonly_registry(self):
+    def test_write_links_never_checks_out_or_modifies_readonly_shared_links(self):
         import types
         with tempfile.TemporaryDirectory() as temp:
-            file = Path(temp) / 'Links.json'
-            file.write_text('{"old":{}}')
-            file.chmod(0o444)
+            root = Path(temp)
+            shared = root / 'Config/AssetHive/Links.json'
+            shared.parent.mkdir(parents=True)
+            shared.write_text('{"shared":{"path":"/Game/Shared.Shared"}}', encoding='utf-8')
+            shared.chmod(0o444)
+            local = root / 'Saved/AssetHive/Links.local.json'
             calls = []
-            def checkout(path, silent):
-                calls.append(path)
-                Path(path).chmod(0o666)
-                return True
-            control = types.SimpleNamespace(is_enabled=lambda: True, is_available=lambda: True,
-                                            check_out_or_add_file=checkout)
+            control = types.SimpleNamespace(
+                is_enabled=lambda: True,
+                is_available=lambda: False,
+                check_out_or_add_file=lambda *args: calls.append(args) or True,
+            )
             try:
-                with patch.object(module, 'store_path', return_value=file), patch.object(module.unreal, 'SourceControl', control, create=True):
-                    module.write_links({'new': {}})
-                self.assertEqual(calls, [str(file)])
-                self.assertEqual(json.loads(file.read_text()), {'new': {}})
+                with patch.object(module, 'shared_store_path', return_value=shared), \
+                     patch.object(module, 'store_path', return_value=local), \
+                     patch.object(module.unreal, 'SourceControl', control, create=True):
+                    module.write_links({
+                        'shared': {'path': '/Game/Shared.Shared'},
+                        'local': {'path': '/Game/Local.Local'},
+                    })
+                    merged = module.read_links()
+                self.assertEqual(calls, [])
+                self.assertEqual(json.loads(shared.read_text(encoding='utf-8')), {'shared': {'path': '/Game/Shared.Shared'}})
+                self.assertTrue(local.is_file())
+                self.assertEqual(merged, {
+                    'shared': {'path': '/Game/Shared.Shared'},
+                    'local': {'path': '/Game/Local.Local'},
+                })
             finally:
-                file.chmod(0o666)
+                shared.chmod(0o666)
 
-    def test_readonly_registry_without_provider_preserves_original(self):
+    def test_local_overlay_preserves_new_shared_entries_and_supports_override_and_delete(self):
         with tempfile.TemporaryDirectory() as temp:
-            file = Path(temp) / 'Links.json'
-            file.write_text('{"old":{}}')
-            file.chmod(0o444)
-            try:
-                with patch.object(module, 'store_path', return_value=file), patch.object(module.unreal, 'SourceControl', None, create=True):
-                    with self.assertRaisesRegex(RuntimeError, '只读'):
-                        module.write_links({'new': {}})
-                self.assertEqual(json.loads(file.read_text()), {'old': {}})
-                self.assertEqual(list(Path(temp).glob('*.tmp')), [])
-            finally:
-                file.chmod(0o666)
+            root = Path(temp)
+            shared = root / 'Config/AssetHive/Links.json'
+            shared.parent.mkdir(parents=True)
+            shared.write_text(json.dumps({
+                'keep': {'path': '/Game/Keep.Keep'},
+                'override': {'path': '/Game/Old.Old'},
+                'remove': {'path': '/Game/Remove.Remove'},
+            }), encoding='utf-8')
+            local = root / 'Saved/AssetHive/Links.local.json'
+            with patch.object(module, 'shared_store_path', return_value=shared), \
+                 patch.object(module, 'store_path', return_value=local), \
+                 patch.object(module.unreal, 'SourceControl', None, create=True):
+                module.write_links({
+                    'keep': {'path': '/Game/Keep.Keep'},
+                    'override': {'path': '/Game/New.New'},
+                    'added': {'path': '/Game/Added.Added'},
+                })
+                # Simulate another teammate syncing a new shared entry into Config/AssetHive/Links.json
+                shared.write_text(json.dumps({
+                    'keep': {'path': '/Game/Keep.Keep'},
+                    'override': {'path': '/Game/Old.Old'},
+                    'remove': {'path': '/Game/Remove.Remove'},
+                    'from_p4': {'path': '/Game/FromP4.FromP4'},
+                }), encoding='utf-8')
+                merged = module.read_links()
+            self.assertEqual(merged, {
+                'keep': {'path': '/Game/Keep.Keep'},
+                'override': {'path': '/Game/New.New'},
+                'added': {'path': '/Game/Added.Added'},
+                'from_p4': {'path': '/Game/FromP4.FromP4'},
+            })
+            self.assertEqual(list(local.parent.glob('*.tmp')), [])
 
-    def test_shared_link_store_checks_out_existing_file_before_replacing(self):
+    def test_store_paths_resolve_shared_config_and_local_saved(self):
         import types
         with tempfile.TemporaryDirectory() as temp:
-            file = Path(temp)/'Links.json'
-            file.write_text('{"old":{}}')
-            control = types.SimpleNamespace(is_enabled=lambda:True, is_available=lambda:True,
-                                            check_out_or_add_file=lambda *args:False)
-            with patch.object(module, 'store_path', return_value=file), patch.object(module.unreal, 'SourceControl', control, create=True):
-                with self.assertRaises(RuntimeError): module.write_links({'new':{}})
-            self.assertEqual(json.loads(file.read_text()), {'old':{}})
-
-    def test_failed_source_control_add_rolls_back_only_new_link_file(self):
-        import types
-        with tempfile.TemporaryDirectory() as temp:
-            file=Path(temp)/'Links.json'
-            control=types.SimpleNamespace(is_enabled=lambda:True,is_available=lambda:True,
-                                           check_out_or_add_file=lambda *args:False)
-            with patch.object(module,'store_path',return_value=file),patch.object(module.unreal,'SourceControl',control,create=True):
-                with self.assertRaises(RuntimeError):module.write_links({'new':{}})
-            self.assertFalse(file.exists())
+            paths = types.SimpleNamespace(
+                project_dir=lambda: temp,
+                project_saved_dir=lambda: str(Path(temp) / 'Saved'),
+                convert_relative_path_to_full=lambda value: value,
+            )
+            with patch.object(module.unreal, 'Paths', paths, create=True):
+                self.assertEqual(module.shared_store_path(), Path(temp) / 'Config/AssetHive/Links.json')
+                self.assertEqual(module.store_path(), Path(temp) / 'Saved/AssetHive/Links.local.json')
 
     def test_repeated_material_binding_uses_exact_export_slot_aliases(self):
         class Material:

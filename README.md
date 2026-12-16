@@ -2,7 +2,12 @@
 
 Download the plugin from [Releases](https://github.com/Biscuits-Lab/AssetHivePlugin/releases).
 
-The current source version is **1.2.27**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
+The current source version is **1.2.28**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
+
+## 1.2.28
+
+- Stop checking out or writing `Config/AssetHive/Links.json` in Perforce; keep it strictly read-only as the shared baseline.
+- Persist local link additions, overrides, and deletions to `Saved/AssetHive/Links.local.json` and merge them automatically on read in both `assethive_link_only.py` and `assethive_suit_import.py`.
 
 ## 1.2.27
 

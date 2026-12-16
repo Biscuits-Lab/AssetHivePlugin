@@ -112,8 +112,32 @@ def material_contract(obj, entry, targets):
     return current
 
 
+LOCAL_OVERLAY_MARKER = '__assethiveLocalOverlay__'
+
+
+def _full_path(value):
+    paths = getattr(unreal, 'Paths', None)
+    converter = getattr(paths, 'convert_relative_path_to_full', None) if paths else None
+    return Path(converter(value) if converter else value)
+
+
+def shared_store_path():
+    paths = getattr(unreal, 'Paths', None)
+    project_dir = getattr(paths, 'project_dir', None) if paths else None
+    if not project_dir:
+        return None
+    return _full_path(project_dir()) / 'Config/AssetHive/Links.json'
+
+
 def store_path():
-    return Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_dir())) / 'Config/AssetHive/Links.json'
+    paths = getattr(unreal, 'Paths', None)
+    saved_dir = getattr(paths, 'project_saved_dir', None) if paths else None
+    if saved_dir:
+        return _full_path(saved_dir()) / 'AssetHive/Links.local.json'
+    project_dir = getattr(paths, 'project_dir', None) if paths else None
+    if project_dir:
+        return _full_path(project_dir()) / 'Saved/AssetHive/Links.local.json'
+    return None
 
 
 def material_evidence(obj, entry, targets):
@@ -148,9 +172,27 @@ def material_evidence(obj, entry, targets):
     return expected, exported if expected else {}
 
 
+def _read_json_dict(path):
+    if not path or not path.is_file():
+        return {}
+    data = json.loads(path.read_text(encoding='utf-8'))
+    return data if isinstance(data, dict) else {}
+
+
 def read_links():
-    file = store_path()
-    return json.loads(file.read_text(encoding='utf-8')) if file.is_file() else {}
+    shared = _read_json_dict(shared_store_path())
+    local = _read_json_dict(store_path())
+    if local.get(LOCAL_OVERLAY_MARKER) == 1:
+        merged = dict(shared)
+        for key in local.get('deleted', ()):
+            merged.pop(key, None)
+        entries = local.get('entries')
+        if isinstance(entries, dict):
+            merged.update(entries)
+        return merged
+    merged = dict(shared)
+    merged.update(local)
+    return merged
 
 
 def atomic_json(path, value):
@@ -165,21 +207,15 @@ def atomic_json(path, value):
 
 
 def write_links(links):
+    """Persist link changes to local Saved/AssetHive/Links.local.json without touching or checking out Config/AssetHive/Links.json."""
     path = store_path()
-    # USourceControlHelpers is exposed as unreal.SourceControl (ScriptName).
-    control = getattr(unreal, 'SourceControl', None)
-    enabled = bool(control and control.is_enabled())
-    if enabled and not control.is_available():
-        raise RuntimeError('版本控制不可用，尚未保存共享关联记录；请恢复项目版本控制连接后重试')
-    existed = path.is_file()
-    if enabled and existed and not control.check_out_or_add_file(str(path), True):
-        raise RuntimeError('无法签出项目共享关联记录 Config/AssetHive/Links.json；未修改关联')
-    if existed and not path.stat().st_mode & 0o200:
-        raise RuntimeError('共享关联记录仍为只读；请连接项目版本控制并签出 Config/AssetHive/Links.json 后重试，未修改关联')
-    atomic_json(path, links)
-    if enabled and not existed and not control.check_out_or_add_file(str(path), True):
-        path.unlink()  # Roll back only the new file this call just created.
-        raise RuntimeError('无法将共享关联记录加入版本控制；未建立关联')
+    if not path:
+        raise RuntimeError('无法确定本地关联缓存路径 Saved/AssetHive/Links.local.json')
+    shared = _read_json_dict(shared_store_path())
+    entries = {key: value for key, value in links.items() if shared.get(key) != value}
+    deleted = sorted(key for key in shared if key not in links)
+    payload = {LOCAL_OVERLAY_MARKER: 1, 'entries': entries, 'deleted': deleted}
+    atomic_json(path, payload)
 
 
 def check_dir(token):
