@@ -169,7 +169,24 @@ def binding(item, material, records, api, dirty):
     return dict(key=key, path=record['path'], parameter=param, channel=channel, switch=switch)
 
 
-def inspect(job, rows, records, api):
+def inspect_blockout_replacement(job, rows, records, api, replacing):
+	# The allow-list comes from the editor's live slots, never from the desktop.
+	active = {e['key'] for suit in job['suits'] for e in suit['entries']}
+	planned = {item['key'] for item in job.get('removals', [])}
+	for key, (item, _) in sorted(replacing.items()):
+		if key not in active and key not in planned:
+			job.setdefault('removals', []).append(item)
+	if not job.get('removals'):
+		return {'entries': rows, 'inspectToken': api.digest(rows)}
+	if any(key not in records for key in replacing):
+		confirmed = api.registry_for_send(job, replacing)
+		for key in replacing:
+			if key in confirmed:
+				records.setdefault(key, confirmed[key])
+	return inspect(job, rows, records, api, replacing)
+
+
+def inspect(job, rows, records, api, replacing=None):
     items = job['removals']
     keys = {item['key'] for item in items}
     current = {row['key']: row for row in rows if row['action'] != 'retained'}
@@ -195,11 +212,20 @@ def inspect(job, rows, records, api):
                 raise RuntimeError('缺少本次资产的删减记录')
             obj, stamp = owned(item, records, api, dirty)
             row['receiptDigest'] = api.digest([stamp, records[key]])
+            if replacing and key in replacing:
+                _, mesh_keys = replacing[key]
+                if any(current.get(k, {}).get('status') != 'ready' or current[k]['action'] not in ('updated','updatedRenamed','repair')
+                       or current[k]['assetId'] != item['assetId'] for k in mesh_keys):
+                    raise RuntimeError('原色模型尚未全部确认替换')
+                row['replacementMeshes'] = sorted(mesh_keys)
+                row['message'] = 'AITex 模型保存成功且无其他引用后删除原色实例'
             if any(key in (entry.get(field) or {}).values() for entry in active.values() for field in ('materials', 'textures')):
                 raise RuntimeError('当前发送内容仍在使用')
             row['removalHelpers'] = owned_helpers(item, obj, stamp, records, api, dirty, loaded)
             users = references(path, api, records, loaded) - {package(h['path']) for h in row['removalHelpers']}
             for user in sorted(users):
+                if any(package(current[k].get('path')) == user for k in row.get('replacementMeshes', [])):
+                    continue
                 if user in ready:
                     row['removalAfter'].append(ready[user])
                     continue
@@ -267,9 +293,12 @@ def apply(job, rows, records, api):
     items = {item['key']: item for item in job['removals']}
     pending = [row for row in rows if row['action'] == 'removeUE' and row['status'] == 'ready']
     completed = set()
+    by_key = {row['key']:row for row in rows}
     for row in pending:
         if job['decisions'][row['key']] == 'skip':
             row.update(status='skipped', message='本次跳过')
+        elif any(by_key.get(k, {}).get('status') != 'success' for k in row.get('replacementMeshes', [])):
+            row.update(status='skipped', message='模型未完成替换，已保留原色材质')
         elif any(r['action'] != 'removeUE' and (r['status'] in ('failed', 'blocked')
                  or r['status'] == 'skipped' and any(b['key'] == r['key'] for b in row['removalBindings'])) for r in rows):
             row.update(status='skipped', message='其他资源未全部发送或保存，已暂停删除')
@@ -287,6 +316,10 @@ def apply(job, rows, records, api):
     # A just-loaded disk asset can still be held by the async loader. In UE
     # 5.8 the editor can report success while such a package remains on disk.
     api.unreal.collect_garbage()
+    replaced = {by_key[k]['path'].split('.')[0] for row in pending for k in row.get('replacementMeshes', [])}
+    if replaced:
+        api.unreal.AssetRegistryHelpers.get_asset_registry().scan_modified_asset_files(
+            [shared.filename(path).replace('\\','/') for path in sorted(replaced)])
     loaded = loaded_users(api)
     for row in pending:
         key = row['key']

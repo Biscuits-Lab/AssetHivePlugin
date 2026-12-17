@@ -53,6 +53,109 @@ class Asset:
 
 
 class SuitImportTests(unittest.TestCase):
+    def test_shared_blockout_transition_requires_matching_clothing_instance(self):
+        entry = dict(kind='staticMesh', config=dict(family='suit', materialMode='blockout', blockoutVariant='shared'),
+                     materials={'MI_Blockout': 'suit:material:blockout'})
+        materials = {'suit:material:blockout': {'config': {'materialRole': 'sharedBlockout'}}}
+        self.assertTrue(module.shared_blockout_mesh(entry, materials))
+        self.assertFalse(module.shared_blockout_mesh(entry, {}))
+        self.assertFalse(module.shared_blockout_mesh({**entry, 'kind':'skeletalMesh'}, materials))
+        for field, other in [('family','npc'), ('materialMode','formal'), ('blockoutVariant','original')]:
+            changed = {**entry, 'config': {**entry['config'], field:other}}
+            self.assertFalse(module.shared_blockout_mesh(changed, materials))
+
+    def test_blockout_recheck_preserves_stamp_only_for_matching_empty_link(self):
+        key, path = 'suit:staticMesh:arm:blockout', '/Game/Test/SM_Arm_Blockout'
+        stamp = dict(key=key, kind='staticMesh', sourceHash='original', config={'materialMode':'blockout'})
+        mesh = Asset(key, path, stamp)
+        link = dict(key=key, path=path, pathOnly=True, linkOnly=True)
+        self.assertEqual(module.blockout_stage_receipt(mesh, link), stamp)
+        for changes in ({'key':'other'}, {'sourceHash':'confirmed'}, {'pathOnly':False}):
+            existing = {**link, **changes}
+            self.assertEqual(module.blockout_stage_receipt(mesh, existing), existing)
+
+    def test_retire_only_owned_original_colors_on_previous_slots(self):
+        class Mesh(Asset):
+            def get_editor_property(self, prop): return self.slots
+        class Instance(Asset):
+            def get_name(self): return self.path.rsplit('/', 1)[-1]
+            def get_editor_property(self, prop): return self.parent
+        master = '/Game/MaterialLibrary/Character/Common/M_Blockout'
+        old = 'suit:blockout:abc:mi'
+        key = 'suit:staticMesh:arm:blockout'
+        mi = Instance(old, '/Game/Test/MI_BO_Test', dict(key=old, config=dict(parentPath=master, blockoutMaterial={})))
+        mi.parent = Asset('', master, {})
+        mesh = Mesh(key, '/Game/Test/SM_Arm_Blockout',
+                    dict(key=key, config=dict(materialMode='blockout'), materials={'clothing':old}))
+        mesh.slots = [types.SimpleNamespace(material_interface=mi)]
+        def retire(owner):
+            return module.retiring_blockout_materials(dict(assetId=owner, targetRoot='/Game/Test'), {'key':key}, mesh)
+        with patch.object(module.unreal, 'StaticMesh', Mesh, create=True), patch.object(module.unreal, 'MaterialInstanceConstant', Instance, create=True):
+            self.assertEqual(list(retire('suit')), [old])
+            self.assertEqual(retire('other'), {})
+            mi.parent = Asset('', master + '_AITex', {})
+            self.assertEqual(retire('suit'), {})
+            mi.parent = Asset('', master, {})
+            mi.tags[module.KEY] = 'suit:blockout:xyz:mi'
+            self.assertEqual(retire('suit'), {})
+
+    def test_checkout_recovers_only_unique_empty_links_for_explicit_texture_removal(self):
+        import json
+        key, tex = 'A:material:hat', 'A:texture:hat:N'
+        root = '/Game/Characters/Monster/A/'
+        matpath, texpath = root + 'MI_Hat', root + 'T_Hat_N'
+        link = dict(key=key, assetId='A', kind='material', path=matpath, pathOnly=True,
+                    linkOnly=True, linkRevision='link')
+        material = dict(key=key, kind='material', targetPath=matpath, textures={'N': tex},
+                        appliedMaterial={'textures': {'N': texpath}})
+        texture = dict(key=tex, kind='texture', targetPath=texpath, sourceHash='old', channel='N')
+        objects = {matpath: Asset(key, matpath, material), texpath: Asset(tex, texpath, texture)}
+        job = dict(preserveExistingMaterials=True, suits=[dict(assetId='A', entries=[material])],
+                   removals=[dict(assetId='A', key=tex, kind='texture', path=texpath,
+                                  eventId='event', channel='N', sourceHash='old', sourceName='T_Hat_N.png')])
+        rows = [dict(key=key, path=matpath), dict(key=tex, path=texpath)]
+        library = types.SimpleNamespace(query_character_status_assets=lambda *args: json.dumps({'assets': rows}))
+        registry = {key: link}
+        with patch.object(module.unreal, 'AssetHiveModelCatalogLibrary', library, create=True), \
+                patch.object(module, 'load', side_effect=objects.get), \
+                patch.object(module, 'read_registry', side_effect=lambda: dict(registry)):
+            restored = module.registry_for_send(job)
+            self.assertEqual(restored[key]['linkRevision'], 'link')
+            self.assertEqual(restored[key]['appliedMaterial']['textures']['N'], texpath)
+            self.assertEqual(restored[tex]['sourceHash'], 'old')
+            self.assertNotIn('textures', link)
+            rows.append(dict(key=tex, path=texpath + '_Copy'))
+            self.assertNotIn(tex, module.registry_for_send(job))
+            rows.pop()
+            objects[texpath].tags[module.KEY] = 'B:texture:hat:N'
+            self.assertNotIn(tex, module.registry_for_send(job))
+            objects[texpath].tags[module.KEY] = tex
+            job['removals'][0]['shared'] = True
+            self.assertNotIn(tex, module.registry_for_send(job))
+            job['removals'][0]['shared'] = False
+            registry[tex] = dict(texture, path=texpath, assetId='A', linkOnly=True, pathOnly=True, sourceHash='new')
+            self.assertEqual(module.registry_for_send(job)[tex]['sourceHash'], 'new')
+            for conflict in (dict(preservedMaterialOwner='B:material:hat'), dict(textures={}),
+                             dict(path=matpath + '_Moved'), dict(assetId='B')):
+                registry[key] = {**link, **conflict}
+                self.assertEqual(module.registry_for_send(job)[key], registry[key])
+
+    def test_additional_binding_requires_readback_and_keeps_untouched_history(self):
+        old = {'parent': '/Game/M', 'textures': {'D': '/Game/T_D.T_D'}}
+        obj = Asset('A:material:hat', '/Game/MI', {'appliedMaterial': old})
+        texture = Asset('A:texture:hat:N', '/Game/T_N.T_N', {})
+        new = {'N': {'key': 'A:texture:hat:N', 'parameter': 'VT_Normal'}}
+        resolved = {'A:texture:hat:N': texture}
+        with patch.object(module.MEL, 'get_material_instance_texture_parameter_value', create=True,
+                          return_value=texture) as read:
+            saved = module.preserved_material_values(obj, {}, new, resolved)
+            read.assert_called_once_with(obj, 'VT_Normal')
+            self.assertEqual(saved['textures'], {'D': '/Game/T_D.T_D', 'N': texture.path})
+            self.assertEqual(saved['parent'], old['parent'])
+            read.return_value = Asset('other', '/Game/Other.Other', {})
+            with self.assertRaises(RuntimeError):
+                module.preserved_material_values(obj, {}, new, resolved)
+
     def test_preserved_unchanged_material_never_saves_preexisting_dirty_artist_work(self):
         obj=Asset('old','/Game/MI_Locked.MI_Locked',{})
         dirty=[types.SimpleNamespace(get_path_name=lambda:'/Game/MI_Locked')]

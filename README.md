@@ -2,7 +2,14 @@
 
 Download the plugin from [Releases](https://github.com/Biscuits-Lab/AssetHivePlugin/releases).
 
-The current source version is **1.2.28**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
+The current source version is **1.2.29**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
+
+## 1.2.29
+
+- Upgrade suit Blockout meshes in place with AssetHive 2.3.37. AITex takes priority over FBX colors and keeps the existing mesh paths.
+- Bind the clothing slots to one M_Blockout_AITex instance with virtual textures. Keep shared skin materials intact.
+- Preview obsolete color instances and remove them only after the replacement meshes have been saved and all other references have been checked.
+- Recover verified material and mesh history after switching workspaces.
 
 ## 1.2.28
 

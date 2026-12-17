@@ -21,6 +21,11 @@ ITEM_MASKED_TEMPLATE = '/Game/MaterialLibrary/Character/Common/M_GamePlayItem_Ba
 MONSTER_CLOTH_TEMPLATE = '/Game/MaterialLibrary/Character/Common/M_Char_Monster_ComplexShading'
 MONSTER_SKIN_TEMPLATE = '/Game/MaterialLibrary/Character/Common/M_Char_Monster_skin'
 TEMPLATE = '/Game/MaterialLibrary/Character/MI_Suit_ComplexShading/'
+SHARED_BLOCKOUT_PARENT = '/Game/MaterialLibrary/Character/Common/M_Blockout_AITex'
+SHARED_BLOCKOUT_PARAMETERS = {
+	'D': 'Blockout_Basecolor', 'N': 'Blockout_Normal', 'ORM': 'Blockout_ORM', 'A': 'Blockout_Alpha',
+}
+SUIT_VT_PARENTS = (TEMPLATE + 'MI_Char_Suit_ComplexShading_VT', TEMPLATE + 'MI_Char_Suit_ComplexShading_Masked_VT')
 WEAPON_TEMPLATE = '/Game/MaterialLibrary/Weapon/Common/M_Weapon_Slab'
 MONSTER_WEAPON_TEMPLATE = '/Game/MaterialLibrary/Weapon/Common/M_Weapon_Monster'
 
@@ -426,6 +431,83 @@ def read_registry():
     return records
 
 
+def registry_for_send(job, replacement_keys=()):
+    """Recover missing channel history after a checkout, never replace an import or a manual association."""
+    records = read_registry()
+    library = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
+    if job.get('associationSync') or not hasattr(library, 'query_character_status_assets'):
+        return records
+
+    candidates = {}
+    for suit in job.get('suits', []):
+        for entry in suit['entries']:
+            key = entry['key']
+            if entry['kind'] == 'material' and (job.get('preserveExistingMaterials') or job.get('removals')):
+                candidates[key] = (suit['assetId'], 'material', records.get(key, {}).get('path') or entry.get('targetPath'))
+    for item in job.get('removals', []):
+        # A fresh P4 workspace has the stamped mesh and instances but no Saved
+        # registry. Only recover keys derived from actual slots in this check.
+        if (item.get('kind') == 'material' and item['key'] in replacement_keys
+                and item.get('eventId') == 'replace-shared-blockout'):
+            candidates[item['key']] = (item['assetId'], 'material', item['path'])
+        if (item.get('kind') == 'texture' and item.get('eventId') and not item.get('shared')
+                and item.get('sourceHash') and item.get('sourceName') and item.get('channel')):
+            candidates[item['key']] = (item['assetId'], 'texture', item['path'])
+
+    # Only an empty location link or a missing local cache may be filled in.
+    # A stale hash, channel map, shared owner or a different path stays protected.
+    pending = {}
+    for key, (owner, kind, path) in candidates.items():
+        old = records.get(key, {})
+        if old and not (old.get('pathOnly') and old.get('linkOnly') and old.get('key') == key
+                        and old.get('assetId') == owner and old.get('kind') == kind
+                        and same_ue_package(old.get('path'), path)
+                        and not any(field in old for field in ('textures', 'appliedMaterial', 'sourceHash', 'sourcePath',
+                                                             'channel', 'fingerprint', 'preservedMaterialOwner',
+                                                             'sharedReferenceKeys', 'sharedMeshOwner'))):
+            continue
+        if owner and path and key.startswith(owner + ':') and (old or job.get('removals')):
+            pending[key] = (owner, kind, path)
+    if not pending:
+        return records
+    snapshot = json.loads(library.query_character_status_assets(list(pending), []))
+    if snapshot.get('error'):
+        return records
+    matches = {}
+    for row in snapshot['assets']:
+        matches.setdefault(row['key'], []).append(row['path'])
+    for key, (owner, kind, path) in pending.items():
+        paths = matches.get(key, [])
+        if len(paths) != 1 or not same_ue_package(paths[0], path):
+            continue
+        obj = load(path)
+        if not obj or str(EAL.get_metadata_tag(obj, KEY)) != key:
+            continue
+        stamp = receipt(obj)
+        if kind == 'material' and ('textures' not in stamp or 'appliedMaterial' not in stamp):
+            continue
+        if (stamp.get('key') == key and stamp.get('kind') == kind and stamp.get('assetId', owner) == owner
+                and same_ue_package(stamp.get('targetPath'), path) and same_ue_package(object_path(obj), path)
+                and not stamp.get('preservedMaterialOwner') and not stamp.get('sharedMeshOwner')
+                and not (set(stamp.get('sharedReferenceKeys', [])) - {key})):
+            records[key] = {**stamp, 'assetId': owner, 'path': object_path(obj), **records.get(key, {})}
+    return records
+
+
+def preserved_material_values(obj, previous, additions, resolved):
+    """Only the parameters just written and read back become new binding evidence."""
+    applied = receipt(obj, previous).get('appliedMaterial', {})
+    if not additions:
+        return applied
+    textures = dict(applied.get('textures', {}))
+    for channel, binding in additions.items():
+        actual = MEL.get_material_instance_texture_parameter_value(obj, binding['parameter'])
+        if not actual or not same_ue_package(object_path(actual), object_path(resolved.get(binding['key']))):
+            raise RuntimeError('新增贴图参数未生效：' + binding['parameter'])
+        textures[channel] = object_path(actual)
+    return {**applied, 'textures': textures}
+
+
 def write_registry(records):
     path = registry_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -450,6 +532,17 @@ def owned_objects(keys):
                 if not any(same_ue_package(object_path(obj), object_path(other)) for other in result[key]):
                     result[key].append(obj)
     return result
+
+
+def blockout_stage_receipt(obj, previous):
+	"""A location-only auto-link must not hide a verified stage on the second probe."""
+	if (previous.get('pathOnly') and previous.get('linkOnly') and not previous.get('sourceHash')
+			and same_ue_package(previous.get('path'), object_path(obj))
+			and previous.get('key') == str(EAL.get_metadata_tag(obj, KEY) or '')):
+		stamp = receipt(obj)
+		if stamp.get('kind') == 'staticMesh' and stamp.get('key') == previous['key']:
+			return stamp
+	return receipt(obj, previous)
 
 
 def confirmed_identity_target(entry, previous):
@@ -488,6 +581,10 @@ def material_parameters(parent, entry=None):
 
 def base_material_parameters(parent, entry=None):
     names = [str(name) for name in MEL.get_texture_parameter_names(parent)]
+    # Existing-material updates resolve the active parent's parameters without an entry.
+    if (entry and entry.get('config', {}).get('materialRole') == 'sharedBlockout'
+            or not entry and set(SHARED_BLOCKOUT_PARAMETERS.values()).issubset(names)):
+        return {channel: name for channel, name in SHARED_BLOCKOUT_PARAMETERS.items() if name in names}
     if entry and item_material_entry(entry):
         mapping = {'D': 'Diffuse_VT', 'N': 'Normal_VT', 'ORM': 'ORM_VT', 'E': 'Emissive_Tex_VT', 'A': 'OpacityMasked_VT'}
         return {channel: name for channel, name in mapping.items() if name in names}
@@ -726,6 +823,8 @@ def configure_monster_instance(obj, entry, previous):
 def configure_emissive_instance(obj, entry, previous):
     """Enable a newly managed emissive channel without overwriting later UE edits."""
     config = entry['config']
+    if config.get('materialRole') == 'sharedBlockout':
+        return
     reparented = previous.get('config', {}).get('parentPath') != config['parentPath']
     has_emissive = bool(entry.get('textures', {}).get('E'))
     had_emissive = bool(previous.get('textures', {}).get('E'))
@@ -876,6 +975,77 @@ def check_skeleton_extension_source_control(entry):
         raise RuntimeError('骨架不是最新版本：' + path + '；请先保存工作并关闭 UE，在 P4 对这个文件获取最新版本，然后重新打开 UE 并在 AssetHive 重新检查。服务器新版可能已经包含这些骨骼，不需要重新绑定。')
     if getattr(state, 'is_checked_out_other', False):
         raise RuntimeError('骨架被其他人占用：' + path + '；占用者：' + str(getattr(state, 'checked_out_other', '') or '其他同事') + '。请让对方提交并解锁，再更新文件并重新检查。')
+
+
+def normalize_shared_blockout(job):
+	"""R3 sends the dedicated shared directory but still names the regular suit template."""
+	for suit in job['suits']:
+		for entry in suit['entries']:
+			config = entry.get('config', {})
+			if (entry.get('kind') == 'material' and config.get('family') == 'suit'
+					and not config.get('materialRole') and config.get('parentPath') in SUIT_VT_PARENTS
+					and '/Materials/SharedBlockout/' in entry.get('targetPath', '')
+					and entry.get('groupName', '').lower() == 'blockout' and entry.get('textures', {}).get('D')):
+				config.update(materialRole='sharedBlockout', parentPath=SHARED_BLOCKOUT_PARENT, virtualTexture=True)
+				entry['fingerprint'] = digest([entry.get('fingerprint'), config])
+
+
+def shared_blockout_mesh(entry, planned):
+	cfg = entry.get('config', {})
+	if (entry.get('kind') != 'staticMesh' or cfg.get('family') != 'suit'
+			or cfg.get('materialMode') != 'blockout' or cfg.get('blockoutVariant') != 'shared'):
+		return False
+	return any(planned.get(key, {}).get('config', {}).get('materialRole') == 'sharedBlockout'
+		for key in entry.get('materials', {}).values())
+
+
+def retiring_blockout_materials(suit, entry, obj):
+	"""Only prior, stamped original-color instances actually used by this mesh."""
+	if not obj or not isinstance(obj, unreal.StaticMesh):
+		return {}
+	old = receipt(obj)
+	old_key = str(EAL.get_metadata_tag(obj, KEY) or '')
+	if old.get('config', {}).get('materialMode') != 'blockout' or old.get('key') != old_key:
+		return {}
+	if old_key != entry['key'] and not legacy_blockout_mesh_key_matches(entry, old_key, old):
+		return {}
+	owner = suit['assetId']
+	found = {}
+	for slot in obj.get_editor_property('static_materials'):
+		mi = slot.material_interface
+		if not isinstance(mi, unreal.MaterialInstanceConstant):
+			continue
+		key = str(EAL.get_metadata_tag(mi, KEY) or '')
+		if (not key.startswith(owner + ':') or ':blockout:' not in key or not key.endswith(':mi')
+				or not mi.get_name().startswith('MI_BO_')):
+			continue
+		stamp = receipt(mi)
+		cfg = stamp.get('config', {})
+		parent = '/Game/MaterialLibrary/Character/Common/M_Blockout'
+		if (cfg.get('parentPath') != parent or 'blockoutMaterial' not in cfg or cfg.get('auxiliaryOwner')
+				or not same_ue_package(object_path(mi.get_editor_property('parent')), parent)):
+			continue
+		location = object_path(mi)
+		if (key not in old.get('materials', {}).values() and not any(same_ue_package(v,location)
+				for v in old.get('externalMaterials', {}).values())):
+			continue
+		found[key] = dict(key=key, kind='material', name=mi.get_name(), assetId=owner, path=location,
+			root=suit['targetRoot'], eventId='replace-shared-blockout', sourceHash=stamp.get('sourceHash'))
+	return found
+
+
+def validate_shared_blockout(entry):
+	config = entry['config']
+	if config.get('family') != 'suit' or config.get('parentPath') != SHARED_BLOCKOUT_PARENT:
+		raise RuntimeError('共享贴图 Blockout 需要指定 M_Blockout_AITex')
+	if not config.get('virtualTexture') or not entry.get('textures', {}).get('D'):
+		raise RuntimeError('共享贴图 Blockout 需要 VT 贴图和 D 底色')
+	parent = load(SHARED_BLOCKOUT_PARENT)
+	if not isinstance(parent, unreal.Material):
+		raise RuntimeError('共享贴图 Blockout 母材质缺失，请同步 ' + SHARED_BLOCKOUT_PARENT)
+	missing = set(entry['textures']) - set(base_material_parameters(parent, entry))
+	if missing:
+		raise RuntimeError('M_Blockout_AITex 缺少贴图参数：' + '、'.join(SHARED_BLOCKOUT_PARAMETERS.get(k, k) for k in sorted(missing)))
 
 
 def validate_entry(entry, deleted_owners=()):
@@ -1049,6 +1219,9 @@ def validate_entry(entry, deleted_owners=()):
         if item_material_entry(entry):
             item_parent(entry)
             return
+        if config.get('materialRole') == 'sharedBlockout':
+            validate_shared_blockout(entry)
+            return
         if config.get('materialRole', '').startswith('hero_'):
             expected = {'hero_face': 'M_Char_Face', 'hero_hair': 'M_Char_Hair', 'hero_eyebrow': 'M_Char_EyeBrow', 'hero_eye': 'M_Char_Eye_CustomIris'}.get(config['materialRole'])
             if config['materialRole'] == 'hero_eye' and config.get('virtualTexture'):
@@ -1181,6 +1354,7 @@ def inspect(job):
     import assethive_existing_materials as existing_materials
     preserve_materials = bool(job.get('preserveExistingMaterials') and not job.get('associationSync'))
     normalize_character_lod_policy(job)
+    normalize_shared_blockout(job)
     normalize_monster_weapon_names(job)
     if job.get('autoAssociate') and not job.get('associationSync'):
         import assethive_auto_association
@@ -1189,7 +1363,7 @@ def inspect(job):
         from types import SimpleNamespace
         import assethive_association_sync
         assethive_association_sync.prepare(job, SimpleNamespace(**globals()))
-    records = read_registry()
+    records = registry_for_send(job)
     skeleton_warnings = {}
     # A missing/new sibling belongs in the directory already associated by the
     # user, rather than recreating the desktop's historical folder alongside it.
@@ -1294,6 +1468,7 @@ def inspect(job):
         if matches:
             located[key] = matches
     rows = []
+    replacing = {}
     for suit, entry in resources:
         row = {'assetId': suit['assetId'], 'key': entry['key'], 'name': entry['name'], 'kind': entry['kind'],
                'partSlot': entry.get('partSlot', ''), 'targetPath': entry['targetPath'], 'status': 'ready', 'action': 'added', 'message': ''}
@@ -1389,7 +1564,20 @@ def inspect(job):
                             and (same_mesh_source(prior, entry) or imported_source_matches(obj, entry))):
                         entry['skeletonImportRequired'] = False
             known_existing = preserve_materials and existing_materials.known(entry, obj, previous, association_api)
-            if known_existing:
+            blockout = (not job.get('associationSync') and obj and entry['kind'] == 'staticMesh'
+                        and entry.get('config', {}).get('family') == 'suit'
+                        and entry['config'].get('materialMode') == 'blockout')
+            prior_ai = blockout and blockout_stage_receipt(obj, previous).get('config', {}).get('blockoutVariant') == 'shared'
+            if prior_ai and entry['config'].get('blockoutVariant') != 'shared':
+                raise RuntimeError('该部件已升级至 AITex，不能用原色 Blockout 覆盖。请刷新资产。')
+            upgrade = blockout and not prior_ai and shared_blockout_mesh(entry, planned)
+            if upgrade:
+                retiring = retiring_blockout_materials(suit, entry, obj)
+                if retiring:
+                    row['replacingBlockout'] = sorted(retiring)
+                    for old_key, item in retiring.items():
+                        replacing.setdefault(old_key, (item, set()))[1].add(entry['key'])
+            if known_existing and not upgrade:
                 existing_materials.preserve_slots(entry, obj, association_api)
             if known_existing and entry.get('kind') == 'material':
                 additions = existing_materials.missing_texture_bindings(obj, entry, association_api, previous)
@@ -1592,6 +1780,12 @@ def inspect(job):
                 rows.append({'assetId': suit['assetId'], 'key': key, 'name': previous.get('name', key),
                              'action': 'retained', 'status': 'unchanged', 'path': previous.get('path', ''),
                              'message': '未包含在本次发送中，UE 保留'})
+    if replacing:
+        import assethive_resource_removals
+        if not hasattr(assethive_resource_removals, 'inspect_blockout_replacement'):
+            import importlib
+            importlib.reload(assethive_resource_removals)
+        return assethive_resource_removals.inspect_blockout_replacement(job, rows, records, association_api, replacing)
     if job.get('removals'):
         import assethive_resource_removals
         return assethive_resource_removals.inspect(job, rows, records, association_api)
@@ -1884,6 +2078,11 @@ def import_file(entry, destination):
         else:
             options.static_mesh_import_data.combine_meshes = True
             options.static_mesh_import_data.auto_generate_collision = False
+            if (previous_model and entry.get('config', {}).get('family') == 'suit'
+                    and entry['config'].get('materialMode') == 'blockout'
+                    and entry['config'].get('blockoutVariant') == 'shared'):
+                options.set_editor_property('reset_to_fbx_on_material_conflict', True)
+                options.static_mesh_import_data.set_editor_property('reorder_material_to_fbx_order', True)
         # Normalize each FBX source axis system, independent of editor import presets.
         mesh_import_data = options.skeletal_mesh_import_data if skeletal else options.static_mesh_import_data
         mesh_import_data.set_editor_property('import_mesh_lods', not skeletal_lods_paused(entry))
@@ -2136,7 +2335,7 @@ def apply_job(job):
                 if not EAL.does_directory_exist(directory):
                     if not EAL.make_directory(directory):
                         raise RuntimeError('Cannot create hair directory: ' + directory)
-    records = read_registry()
+    records = registry_for_send(job, {row['key'] for row in removal_rows if row.get('replacementMeshes')})
     decisions = job.get('decisions', {})
     by_key = {entry['key']: entry for suit in job['suits'] for entry in suit['entries']}
     suit_by_key = {entry['key']: suit for suit in job['suits'] for entry in suit['entries']}
@@ -2335,7 +2534,10 @@ def apply_job(job):
                             elif entry.get('config', {}).get('family') == 'item' and entry['config'].get('deferMaterials'):
                                 pass  # No Item master has been selected; keep existing/default binding.
                             elif entry['kind'] == 'staticMesh' and unused_static_material_slot(obj, slot):
-                                pass  # Retain an unused legacy slot; it has no new surface to bind.
+                                # Reimport can retain unused slots from the old FBX. Leave unrelated slots alone.
+                                if (row.get('replacingBlockout') and slot.material_interface
+                                        and str(EAL.get_metadata_tag(slot.material_interface, KEY)) in row['replacingBlockout']):
+                                    slot.material_interface = None
                             else:
                                 raise RuntimeError('导入后材质槽无法匹配：' + name)
                             # UE Python returns struct copies from array iteration.
@@ -2354,7 +2556,7 @@ def apply_job(job):
                 if records.get(key, {}).get('linkRevision'):
                     saved['linkRevision'] = records[key]['linkRevision']
                 if entry['kind'] == 'material':
-                    saved['appliedMaterial'] = (receipt(obj, records.get(key)).get('appliedMaterial', {})
+                    saved['appliedMaterial'] = (preserved_material_values(obj, records.get(key), row.get('newTextureBindings'), resolved)
                                                 if row.get('preserveExistingMaterial') else current_material_values(obj, entry))
                     if removal_keys and row.get('preserveExistingMaterial'):
                         # A simultaneous addition may save the instance before
@@ -2473,11 +2675,15 @@ def suit_status(job):
         capabilities.append('characterPreserveMaterialsV1')
         capabilities.append('characterSharedTextureAdditionsV1')
         capabilities.append('characterResourceRemovalsV1')
+        capabilities.append('characterSharedBlockoutReplaceV1')
         return {'entries': [], 'capabilities': capabilities}
     if job.get('materialStageProbe'):
         from types import SimpleNamespace
         import assethive_model_stages
-        return assethive_model_stages.inspect(job, SimpleNamespace(**globals()))
+        stage_api = SimpleNamespace(**globals())
+        if job.get('sharedBlockoutProbe'):
+            stage_api.receipt = blockout_stage_receipt
+        return assethive_model_stages.inspect(job, stage_api)
     library = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
     if not library or not hasattr(library, 'query_character_status_assets'):
         raise RuntimeError('请更新 AssetHive 插件并重启编辑器，以使用轻量资源状态检查')
