@@ -71,6 +71,30 @@ def slot_name(slot):
     return str(imported) if imported and str(imported) != 'None' else str(slot.material_slot_name)
 
 
+def binding_identity(slot, kind):
+    # Static FBX reimport can keep the display name while assigning a different
+    # imported slot to that index. Never carry the old MI across that change.
+    display = str(slot.material_slot_name)
+    return (display, slot_name(slot)) if kind == 'staticMesh' else display
+
+
+def refresh_reimported_sections(mesh):
+    """UE can restore the section map after it has built render data in FBX order."""
+    kind = unreal.StaticMeshEditorSubsystem
+    editor = unreal.get_editor_subsystem(kind) or unreal.get_default_object(kind)
+    count = len(mesh.get_editor_property('static_materials'))
+    for lod in range(editor.get_lod_count(mesh)):
+        for section in range(mesh.get_num_sections(lod)):
+            index = editor.get_lod_material_slot(mesh, lod, section)
+            if not 0 <= index < count:
+                raise RuntimeError(f'LOD{lod} 分区 {section} 的材质槽无效，未保存模型')
+            if index != section:
+                # Reapply one existing binding to trigger PostEditChange for
+                # the whole mesh, retaining slot order and artist overrides.
+                editor.set_lod_material_slot(mesh, index, lod, section)
+                return
+
+
 def mapped_slot_name(name, entry):
     """Resolve UE FBX dot/space sanitization only for one source slot."""
     names = set(entry.get('materials', {})) | set(entry.get('externalMaterials', {}))
@@ -1397,7 +1421,7 @@ def associated_directory_is_local(canonical, existing):
 
 
 def formal_blockout_repairs(entry, obj, planned):
-    """Only replace the same character's generated color slots with a planned production MI."""
+    """Upgrade verified generated color slots to the planned production MI."""
     if (entry.get('kind') != 'staticMesh' or entry.get('config', {}).get('family') not in ('monster', 'npc')
             or entry.get('config', {}).get('materialMode') == 'blockout' or not hasattr(obj, 'get_editor_property')):
         return {}
@@ -1653,13 +1677,13 @@ def inspect(job):
                     for old_key, item in retiring.items():
                         replacing.setdefault(old_key, (item, set()))[1].add(entry['key'])
             repairs = formal_blockout_repairs(entry, obj, planned) if obj and not job.get('associationSync') else {}
-            if known_existing and not upgrade:
-                existing_materials.preserve_slots(entry, obj, association_api)
+            slot_repairs = existing_materials.preserve_slots(entry, obj, association_api, planned) if known_existing and not upgrade else []
             if repairs:
                 entry['materials'].update(repairs)
                 for slot in repairs:
                     entry.get('externalMaterials', {}).pop(slot, None)
-                row['repair'] = sorted(repairs)
+            if repairs or slot_repairs:
+                row['repair'] = sorted(set(repairs).union(slot_repairs))
             if known_existing and entry.get('kind') == 'material':
                 additions = existing_materials.missing_texture_bindings(obj, entry, association_api, previous)
                 owner = str(EAL.get_metadata_tag(obj, KEY) or '')
@@ -2561,11 +2585,12 @@ def apply_job(job):
                     if actual != entry['sourceHash']:
                         raise RuntimeError('管理文件内容变化，请重新检查')
                     old_materials = {}
+                    static_reimport = False
                     prior_rig_bindings = ({slot_name(slot): slot.material_interface for slot in obj.get_editor_property('materials')}
                                           if obj and entry['kind'] == 'skeletalMesh' else {})
                     if obj and receipt(obj, records.get(key)) and entry['kind'] in ('staticMesh', 'skeletalMesh'):
                         slots = obj.get_editor_property('static_materials' if entry['kind'] == 'staticMesh' else 'materials')
-                        old_materials = {str(slot.material_slot_name): slot.material_interface for slot in slots}
+                        old_materials = {binding_identity(slot, entry['kind']): slot.material_interface for slot in slots}
                     old_config = receipt(obj, records.get(key)).get('config') if obj else None
                     adopt_item_materials = bool(old_config and old_config.get('deferMaterials') and entry.get('config', {}).get('itemMaterialVersion') and decision != 'keepUE')
                     if row['action'] != 'repair':
@@ -2578,6 +2603,7 @@ def apply_job(job):
                             reset_model_lods(obj, entry)
                         same_texture = texture_source_matches(obj, entry, prior)
                         if not lod_only and not same_texture:
+                            static_reimport = bool(obj and entry['kind'] == 'staticMesh')
                             obj = import_file(entry, destination)
                         if entry['kind'] in ('staticMesh', 'skeletalMesh'):
                             if (not lod_only and entry.get('config', {}).get('ignoreEmbeddedLods')
@@ -2614,8 +2640,9 @@ def apply_job(job):
                         slots = obj.get_editor_property(prop)
                         for index, slot in enumerate(slots):
                             name = mapped_slot_name(slot_name(slot), entry)
-                            if old_materials.get(str(slot.material_slot_name)) and name not in entry.get('auxiliarySlots', []) and name not in row.get('repair', []) and name not in entry.get('publicMaterialChangedSlots', []) and not adopt_item_materials and not entry.get('adoptStaticMaterials') and decision != 'applyMapping' and entry.get('config', {}).get('materialMode') != 'blockout' and (old_config or {}).get('materialMode') != 'blockout':
-                                slot.material_interface = old_materials[str(slot.material_slot_name)]
+                            old_material = old_materials.get(binding_identity(slot, entry['kind']))
+                            if old_material and name not in entry.get('auxiliarySlots', []) and name not in row.get('repair', []) and name not in entry.get('publicMaterialChangedSlots', []) and not adopt_item_materials and not entry.get('adoptStaticMaterials') and decision != 'applyMapping' and entry.get('config', {}).get('materialMode') != 'blockout' and (old_config or {}).get('materialMode') != 'blockout':
+                                slot.material_interface = old_material
                             elif name in entry['materials']:
                                 slot.material_interface = resolved[entry['materials'][name]]
                             elif name in entry.get('externalMaterials', {}):
@@ -2634,6 +2661,8 @@ def apply_job(job):
                             # UE Python returns struct copies from array iteration.
                             slots[index] = slot
                         obj.set_editor_property(prop, slots)
+                        if static_reimport:
+                            refresh_reimported_sections(obj)
                 if row.get('oldKey') and entry['kind'] == 'skeletalMesh' and owned_skeleton_entry(entry):
                     for prop, suffix, kind in [('skeleton', 'skeleton', 'weaponSkeleton'), ('physics_asset', 'physics', 'weaponPhysics')]:
                         helper = obj.get_editor_property(prop)

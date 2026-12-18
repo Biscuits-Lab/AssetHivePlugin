@@ -2,7 +2,13 @@
 
 Download the plugin from [Releases](https://github.com/Biscuits-Lab/AssetHivePlugin/releases).
 
-The current source version is **1.2.30**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
+The current source version is **1.2.31**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
+
+## 1.2.31
+
+- Refresh material assignments immediately after a static mesh reimport.
+- Restore matching skin and weapon materials on owned meshes while preserving artist overrides.
+- Support separate UE folders for items and interactive objects.
 
 ## 1.2.30
 

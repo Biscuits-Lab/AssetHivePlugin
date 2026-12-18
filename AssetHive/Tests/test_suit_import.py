@@ -53,6 +53,103 @@ class Asset:
 
 
 class SuitImportTests(unittest.TestCase):
+    def test_static_reimport_cannot_reuse_a_display_slot_with_a_new_imported_name(self):
+        def slot(imported):
+            return types.SimpleNamespace(material_slot_name='MI_Male01_foot',
+                                         get_editor_property=lambda _: imported)
+        before = module.binding_identity(slot('MI_Male01_foot'), 'staticMesh')
+        self.assertNotEqual(before, module.binding_identity(slot('MI_Male01_eyelash'), 'staticMesh'))
+        self.assertEqual(before, module.binding_identity(slot('MI_Male01_foot'), 'staticMesh'))
+        self.assertEqual('MI_Male01_foot', module.binding_identity(slot('Other'), 'skeletalMesh'))
+
+    def test_static_reimport_refreshes_non_identity_sections_once_without_reordering(self):
+        calls = []
+        maps = [[0, 1, 2], [0, 1]]
+        mesh = types.SimpleNamespace(get_num_sections=lambda lod: len(maps[lod]),
+                                     get_editor_property=lambda _: ['head', 'arm', 'helmet'])
+        editor = types.SimpleNamespace(get_lod_count=lambda _: len(maps),
+            get_lod_material_slot=lambda obj, lod, section: maps[lod][section],
+            set_lod_material_slot=lambda obj, index, lod, section: calls.append((index, lod, section)))
+        with patch.object(module.unreal, 'StaticMeshEditorSubsystem', object(), create=True), \
+                patch.object(module.unreal, 'get_editor_subsystem', lambda kind: editor, create=True):
+            module.refresh_reimported_sections(mesh)
+            self.assertFalse(calls)
+            maps[1] = [2, 0]
+            module.refresh_reimported_sections(mesh)
+            self.assertEqual(calls, [(2, 1, 0)])
+            maps[0] = [0, -1, 2]
+            with self.assertRaisesRegex(RuntimeError, 'LOD0'):
+                module.refresh_reimported_sections(mesh)
+
+    def test_formal_body_repairs_require_a_verified_legacy_default(self):
+        import assethive_existing_materials as existing
+        key, group = 'char:staticMesh:01', 'char:material:01head'
+        head, helmet = 'MI_Male01_head', 'MI_Example_head'
+        prefix = module.ROOT + 'Male_01/Mesh/SK_Male01/Materials/MI_'
+        directory = prefix + 'Male01_'
+        legacy = Asset(group, '/Game/Example/MI_Example_01_head', {})
+        slot = types.SimpleNamespace(material_slot_name=head, material_interface=legacy,
+                                     get_editor_property=lambda _: head)
+        saved = dict(key=key, materials={head: group, helmet: group})
+        mesh = Asset(key, '/Game/Example/SM_Example', saved)
+        mesh.get_editor_property = lambda _: [slot]
+        entry = dict(key=key, kind='staticMesh', config={'family':'monster'},
+                     sharedMaterialSlots=[head], externalMaterials={head: directory+'head01'})
+        self.assertEqual(existing.preserve_slots(entry, mesh, module), [head])
+        self.assertEqual(entry['externalMaterials'][head], directory+'head01')
+        recorded = dict(key=key, externalMaterials={head: legacy.path, helmet: legacy.path})
+        self.assertTrue(existing.legacy_body_binding(entry, recorded, slot, head, module))
+        for previous in (dict(saved, key='other'), dict(saved, materials={head: group}),
+                         dict(saved, publicMaterialExclusions=[head]), {}):
+            self.assertFalse(existing.legacy_body_binding(entry, previous, slot, head, module))
+        slot.material_interface = Asset('', '/Game/Artist/CustomHead', {})
+        self.assertFalse(existing.preserve_slots(entry, mesh, module))
+        self.assertEqual(entry['externalMaterials'][head], '/Game/Artist/CustomHead')
+        for role, old, target in [('arm', 'arm', 'Male01_hand'), ('foot', 'foot', 'Male01_leg'),
+                                  ('eyelash', 'foot', 'Female_eyebrow02')]:
+            name = 'MI_Male01_' + role
+            slot.material_interface = Asset('', directory+old, {})
+            previous = dict(key=key, externalMaterials={name: directory+old})
+            plan = dict(entry, sharedMaterialSlots=[name], externalMaterials={name: prefix+target})
+            self.assertTrue(existing.legacy_body_binding(plan, previous, slot, name, module))
+            self.assertFalse(existing.legacy_body_binding(plan, dict(key=key), slot, name, module))
+            slot.material_interface = Asset('', '/Game/Artist/Custom', {})
+            self.assertFalse(existing.legacy_body_binding(plan, previous, slot, name, module))
+
+    def test_formal_weapon_only_upgrades_its_own_generated_source_material(self):
+        import hashlib
+        import assethive_existing_materials as existing
+        key, name = 'char:staticMesh:torch', 'MI_Example_Torch'
+        source = key + ':source:' + hashlib.sha256(name.encode()).hexdigest()[:16] + ':mi'
+        target = 'char:material:wp01torch'
+        planned = {target: dict(kind='material', config={'materialRole':'monsterWeapon'}, textures={'D':'color'})}
+        entry = dict(key=key, kind='staticMesh', config={'family':'monster'}, materials={name:target})
+        material = Asset(source, '/Game/Source/Old', dict(key=source, config={'sourceSlotOwner':source}))
+        slot = types.SimpleNamespace(material_slot_name=name, get_editor_property=lambda _: name, material_interface=material)
+        mesh = Asset(key, '/Game/Weapon/Torch', dict(key=key, materials={name:source}))
+        mesh.get_editor_property = lambda _: [slot]
+        self.assertEqual(existing.preserve_slots(entry, mesh, module, planned), [name])
+        self.assertEqual(entry['materials'][name], target)
+        missing = dict(entry,materials={},unresolvedMaterials=[name])
+        self.assertFalse(existing.preserve_slots(missing, mesh, module, planned))
+        self.assertEqual(missing['unresolvedMaterials'], [name])
+        self.assertFalse(existing.generated_slot_default(entry, dict(key=key, materials={name:source},
+            publicMaterialExclusions=[name]), slot, name, module))
+        self.assertFalse(existing.generated_slot_default(dict(entry,key='char:staticMesh:other'),
+            module.receipt(mesh), slot, name, module))
+        black = source.replace(':source:', ':untextured:')
+        path = '/Game/Weapon/Material/MI_Torch_Black'
+        old = dict(key=black, config={'sourceSlotOwner': black, 'untexturedBlack': True})
+        mesh = Asset(key, '/Game/Weapon/Torch', dict(key=key, externalMaterials={name:path}))
+        mesh.get_editor_property = lambda _: [slot]
+        slot.material_interface = Asset(black, path, old)
+        self.assertEqual(existing.preserve_slots(entry, mesh, module, planned), [name])
+        slot.material_interface = Asset(black, path, dict(key=black, config={'sourceSlotOwner':black}))
+        self.assertFalse(existing.generated_slot_default(entry, module.receipt(mesh), slot, name, module))
+        slot.material_interface = Asset('', '/Game/Artist/Manual', {})
+        self.assertFalse(existing.preserve_slots(entry, mesh, module, planned))
+        self.assertEqual(entry['externalMaterials'][name], '/Game/Artist/Manual')
+
     def test_only_replace_our_own_generated_blockout_when_promoting_a_weapon(self):
         key = 'monster:staticMesh:axe'
         entry = dict(key=key, kind='staticMesh', config=dict(family='monster'),
