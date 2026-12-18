@@ -1000,16 +1000,24 @@ class SuitImportTests(unittest.TestCase):
         self.assertTrue(rows['other:material:head']['associationPending'])
         self.assertEqual(foreign.tags[module.KEY], 'other:staticMesh:head')
 
-    def test_item_destination_accepts_current_character_root_and_rejects_old_root(self):
+    def test_item_destinations_are_limited_to_item_and_interactable_roots_and_legacy_jobs(self):
+        self.assertIn('characterGameplayRootsV1', module.suit_status({'capabilityProbe': True})['capabilities'])
         entry = {'kind': 'texture', 'channel': 'D', 'sourcePath': str(script),
-                 'targetPath': '/Game/Characters/GameplayItem/Chest/Test/Texture/T_Test_D',
                  'config': {'family': 'item'}}
-        module.validate_entry(entry)
-        for destination in ['/Game/GameplayItems/Chest/Test/Texture/T_Test_D',
-                            '/Game/Characters/GameplayItem/../Other/T_Test_D']:
-            entry['targetPath'] = destination
+        for root in ['/Game/Items/ItemResource/Eat_001', '/Game/Characters/Interactable/WeaponCase_Test',
+                     '/Game/Characters/GameplayItem/Chest/Test']:
+            entry['targetPath'] = root + '/Texture/T_Test_D'
+            module.validate_entry(entry)
+        for root in ['/Game/GameplayItems/Chest/Test', '/Game/Characters/GameplayItem/../Other',
+                     '/Game/Items/Other', '/Game/Items/ItemResourceCopy', '/Game/Characters/InteractableOther',
+                     '/Game/Items/ItemResource/../Other', '/Game/Characters/Interactable//Other']:
+            entry['targetPath'] = root + '/Texture/T_Test_D'
             with self.assertRaisesRegex(RuntimeError, 'Invalid Suit destination'):
                 module.validate_entry(entry)
+        entry['config']['family'] = 'monster'
+        entry['targetPath'] = '/Game/Items/ItemResource/Eat_001/Texture/T_Test_D'
+        with self.assertRaisesRegex(RuntimeError, 'Invalid Suit destination'):
+            module.validate_entry(entry)
 
     def test_item_master_uses_exact_vt_parameters_and_rejects_unsupported_channels(self):
         parent = types.SimpleNamespace()

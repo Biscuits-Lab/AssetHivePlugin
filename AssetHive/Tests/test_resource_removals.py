@@ -39,6 +39,15 @@ class Asset:
 
 
 class RemovalTests(unittest.TestCase):
+    def test_item_removals_stay_inside_the_confirmed_asset_directory(self):
+        root = '/Game/Items/ItemResource/Eat_001'
+        path = root + '/Texture/T_Food.T_Food'
+        self.assertTrue(removals.within_root(path, root))
+        self.assertFalse(removals.within_root(path, '/Game/Items/ItemResource'))
+        self.assertFalse(removals.within_root(path, root + '2'))
+        self.assertFalse(removals.within_root(path.replace('ItemResource', 'Other'), root.replace('ItemResource', 'Other')))
+        self.assertFalse(removals.within_root(root + '/../Other/T_Food', root))
+
     def setUp(self):
         self.tex = Asset('T_Hat_E', T, 'Texture2D', 'texture', sourceHash='abc', channel='E',
                          sourcePath='Texture/T_Hat_Emissive.tga')

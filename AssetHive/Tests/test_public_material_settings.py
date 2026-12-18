@@ -72,6 +72,15 @@ class PublicMaterialSettings(unittest.TestCase):
         self.assertEqual(self.saved, [])
         self.assertIs(self.mesh.slots[0].material_interface, self.old)
 
+    def test_item_mesh_references_include_only_the_item_resource_subtree(self):
+        for folder, expected in [('ItemResource', 2), ('ItemResourceExtra', 1)]:
+            self.mesh.path = f'/Game/Items/{folder}/Eat_001/Mesh/StaticMesh/SM_Test.SM_Test'
+            self.assets[module.package(self.mesh.path).lower()] = self.mesh
+            self.records[self.mesh.key]['path'] = self.mesh.path
+            self.assertEqual(module.run(self.job, self.api)['modelCount'], expected)
+            with patch.object(self.api.EAL, 'find_package_referencers_for_asset', return_value=[]):
+                self.assertEqual(module.run(self.job, self.api)['modelCount'], expected)
+
     def test_sync_saves_both_mesh_types_and_repeat_has_no_changes(self):
         checked = module.run(self.job, self.api)
         result = module.run({**self.job, 'action': 'apply', 'inspectToken': checked['inspectToken']}, self.api)

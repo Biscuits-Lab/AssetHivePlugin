@@ -15,7 +15,10 @@ ROOT = '/Game/Characters/Hero/Asset_PJZ/'
 WEAPON_ROOT = '/Game/Characters/Weapon_PJZ/'
 MONSTER_ROOT = '/Game/Characters/Monster/'
 NPC_ROOT = '/Game/Characters/NPC/'
-ITEM_ROOT = '/Game/Characters/GameplayItem/'
+ITEM_ROOT = '/Game/Items/ItemResource/'
+INTERACTABLE_ROOT = '/Game/Characters/Interactable/'
+# Keep existing associations and jobs from older clients valid.
+ITEM_ROOTS = (ITEM_ROOT, INTERACTABLE_ROOT, '/Game/Characters/GameplayItem/')
 ITEM_TEMPLATE = '/Game/MaterialLibrary/Character/Common/M_GamePlayItem_Base_VT'
 ITEM_MASKED_TEMPLATE = '/Game/MaterialLibrary/Character/Common/M_GamePlayItem_Base_Masked_VT'
 MONSTER_CLOTH_TEMPLATE = '/Game/MaterialLibrary/Character/Common/M_Char_Monster_ComplexShading'
@@ -1115,7 +1118,8 @@ def validate_entry(entry, deleted_owners=()):
     if entry.get('validationError'):
         raise RuntimeError(entry['validationError'])
     path = entry.get('targetPath', '')
-    root = ITEM_ROOT if entry.get('config', {}).get('family') == 'item' else NPC_ROOT if entry.get('config', {}).get('family') == 'npc' else MONSTER_ROOT if entry.get('config', {}).get('family') == 'monster' else WEAPON_ROOT if weapon_entry(entry) else ROOT
+    family = config.get('family')
+    root = ITEM_ROOTS if family == 'item' else NPC_ROOT if family == 'npc' else MONSTER_ROOT if family == 'monster' else WEAPON_ROOT if weapon_entry(entry) else ROOT
     existing_association = entry.get('associationExistingPath') == path and load(path)
     if existing_association and str(EAL.get_metadata_tag(existing_association, KEY)) in ('', entry['key'], *entry.get('associationReferenceKeys', [])):
         root = '/Game/'
@@ -2764,6 +2768,7 @@ def suit_status(job):
         capabilities.append('characterResourceRemovalsV1')
         capabilities.append('characterSharedBlockoutReplaceV1')
         capabilities.append('characterSharedBlockoutFamiliesV1')
+        capabilities.append('characterGameplayRootsV1')
         return {'entries': [], 'capabilities': capabilities}
     if job.get('materialStageProbe'):
         from types import SimpleNamespace

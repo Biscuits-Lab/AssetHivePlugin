@@ -19,8 +19,8 @@ def dirty_packages(api):
 
 def within_root(path, root):
     root = (root or '').rstrip('/')
-    return (re.fullmatch(r'/Game/Characters/[\w/-]+', root)
-            and re.fullmatch(r'/Game/Characters/[\w/-]+(?:\.\w+)?', path)
+    return (re.fullmatch(r'/Game/(?:Characters|Items/ItemResource)/[\w/-]+', root)
+            and re.fullmatch(r'/Game/(?:Characters|Items/ItemResource)/[\w/-]+(?:\.\w+)?', path)
             and package(path).startswith(root.casefold() + '/') and '//' not in path)
 
 

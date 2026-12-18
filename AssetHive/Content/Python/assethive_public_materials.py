@@ -9,6 +9,9 @@ import re
 import unreal
 
 
+MODEL_ROOTS = ('/game/characters/', '/game/items/itemresource/')
+
+
 def package(value):
     return str(value or '').split('.', 1)[0]
 
@@ -87,11 +90,11 @@ def run(job, api):
     candidates = set()
     for source in mapping:
         for candidate in eal.find_package_referencers_for_asset(source, load_assets_to_confirm=False):
-            if package(candidate).startswith('/Game/Characters/'):
+            if package(candidate).lower().startswith(MODEL_ROOTS):
                 candidates.add(package(candidate))
     # Also covers newly linked, unsaved in-memory references not yet in the registry index.
     candidates.update(path for path, record in linked.items()
-                      if path.startswith('/game/characters/') and any(package(value).lower() in mapping
+                      if path.startswith(MODEL_ROOTS) and any(package(value).lower() in mapping
                       for value in record.get('externalMaterials', {}).values()))
     changes = []
     meshes = {}
