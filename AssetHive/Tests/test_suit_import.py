@@ -1206,6 +1206,53 @@ class SuitImportTests(unittest.TestCase):
         self.assertEqual(row['action'], 'unchanged')
         self.assertEqual(row['path'], moved.path)
 
+    def test_weapon_duplicate_without_metadata_warns_even_when_unchanged_and_blocks_new_mesh(self):
+        path = module.WEAPON_ROOT + 'Sword/Sword004_Pojiu/Mesh/StaticMesh/SM_Sword004_Pojiu'
+        peer = path.replace('/SM_', '/SK_')
+        self.entry.update(kind='staticMesh', config={'family': 'weapon'}, name='SM_Sword004_Pojiu',
+                          targetPath=path, materials={}, externalMaterials={})
+        self.records[self.entry['key']] = {**self.entry, 'path': path}
+        mesh = Asset(self.entry['key'], path, self.entry)
+        mesh.get_editor_property = lambda prop: []
+        copy = Asset('', peer, {})
+        with patch.object(module.unreal, 'StaticMesh', Asset, create=True), \
+             patch.object(module, 'lod_policy_report', return_value=None), patch.object(module, 'lod_reset_pending', return_value=False):
+            clean = self.inspect({path: mesh, peer: mesh})
+            self.assertNotIn('weaponStaticPeer', clean['entries'][0])
+            checked = self.inspect({path: mesh, peer: copy})
+            row = checked['entries'][0]
+            self.assertEqual((row['status'], row['action'], row['path']), ('ready', 'unchanged', path), row)
+            self.assertIn(peer, row['submissionWarnings'][0])
+            self.assertNotEqual(clean['inspectToken'], checked['inspectToken'])
+            self.entry['fingerprint'] = 'changed'
+            self.entry['sourceHash'] = 'updated'
+            row = self.inspect({path: mesh, peer: copy})['entries'][0]
+            self.assertEqual((row['action'], row['path']), ('updated', path), row)
+            self.assertIn(peer, row['submissionWarnings'][0])
+            for records in (self.records, {}):
+                self.records = records
+                row = self.inspect({peer: copy})['entries'][0]
+                self.assertEqual(row['status'], 'blocked', row)
+                self.assertIn(peer, row['message'])
+            unclaimed = Asset('', path, {})
+            self.assertEqual(self.inspect({path: unclaimed, peer: copy})['entries'][0]['status'], 'blocked')
+
+    def test_weapon_static_peer_excludes_rig_body_redirect_and_distinct_variant(self):
+        target = '/Game/Test/Weapon/StaticMesh/SM_WP_Minion_01_Axe_Blockout'
+        entry = {'targetPath': target, 'kind': 'staticMesh', 'config': {'family': 'monster'}}
+        peer = target.replace('/SM_', '/SK_')
+        self.assertEqual(module.weapon_static_peer(entry, target), peer)
+        self.assertFalse(module.weapon_static_peer(entry, '/Game/Test/Mesh/StaticMesh/SM_Minion'))
+        self.assertFalse(module.weapon_static_peer(dict(entry, kind='skeletalMesh'), peer))
+        with patch.object(module.unreal, 'StaticMesh', Asset, create=True):
+            for alt in (object(), Asset('', target, {}), Asset('', peer + '_Other', {})):
+                with patch.object(module, 'load', return_value=alt):
+                    row = {}
+                    module.check_weapon_static_target(entry, row, None, {}, set())
+                    self.assertEqual(row, {})
+            with self.assertRaisesRegex(RuntimeError, '同时指定'):
+                module.check_weapon_static_target(entry, {}, None, {}, {peer.casefold()})
+
     def test_new_character_layout_does_not_move_existing_weapon(self):
         entry = {'kind': 'skeletalMesh', 'name': 'SK_WP_VillagerBell_Bell',
                  'targetPath': '/Game/Characters/Monster/Villager/Weapon/SK_WP_VillagerBell_Bell',

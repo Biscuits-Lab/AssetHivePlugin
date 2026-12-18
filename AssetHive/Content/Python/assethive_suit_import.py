@@ -610,6 +610,41 @@ def weapon_entry(entry):
     return entry.get('config', {}).get('family') == 'weapon'
 
 
+def weapon_static_peer(entry, path):
+    """Only compare the exact other prefix in this folder, including the stage and weapon side."""
+    if entry.get('kind') != 'staticMesh':
+        return ''
+    directory, _, name = path.split('.', 1)[0].rpartition('/')
+    if not weapon_entry(entry) and not (entry.get('config', {}).get('family') in ('monster', 'npc')
+                                       and ('/weapon/' in (directory + '/').casefold() or '_wp_' in name.casefold())):
+        return ''
+    prefix, _, stem = name.partition('_')
+    other = {'sm': 'SK', 'sk': 'SM'}.get(prefix.casefold())
+    return directory + '/' + other + '_' + stem if other and stem else ''
+
+
+def check_weapon_static_target(entry, row, obj, previous, planned_statics):
+    path = entry['targetPath'].split('.', 1)[0]
+    peer = weapon_static_peer(entry, path)
+    if not peer:
+        return
+    if peer.casefold() in planned_statics:
+        raise RuntimeError('武器静态模型重复，本次同时指定了两个静态模型。请核对发送清单。\n' + path + '\n' + peer)
+    other = load(peer)
+    # Redirectors can resolve to the very same object. Real rigs are independent.
+    if not other or not isinstance(other, unreal.StaticMesh) or same_ue_package(object_path(other), path):
+        return
+    if not same_ue_package(object_path(other), peer):
+        return
+    row['weaponStaticPeer'] = peer
+    linked = (obj and same_ue_package(object_path(obj), path) and isinstance(obj, unreal.StaticMesh)
+              and (str(EAL.get_metadata_tag(obj, KEY) or '') == entry['key']
+                   or previous.get('linkOnly') and same_ue_package(previous.get('path'), path)))
+    if not linked or not path.rsplit('/', 1)[1].casefold().startswith('sm_'):
+        raise RuntimeError('武器静态模型目标不明确，已停止新建或覆盖。请核对两处位置和引用。\n发送目标 ' + path + '\n已有静态模型 ' + peer)
+    row['submissionWarnings'] = ['同目录另有静态模型 ' + peer + '。本次仅以 ' + path + ' 为目标。请检查额外模型的来源和引用，勿一并提交。']
+
+
 def item_material_entry(entry):
     config = entry.get('config', {})
     return config.get('family') == 'item' and config.get('materialRole') != 'sharedBlockout'
@@ -1478,6 +1513,7 @@ def inspect(job):
                                       material_geometry_matches)
     deleted_owners = set(job.get('deletedOwnerIds', [])) - {suit['assetId'] for suit in job['suits']}
     resources = [(suit, entry) for suit in job['suits'] for entry in suit['entries']]
+    planned_statics = {entry['targetPath'].split('.', 1)[0].casefold() for _, entry in resources if entry['kind'] == 'staticMesh'}
     legacy_keys = {entry['key']: [key for key, saved in records.items()
                                   if key != entry['key'] and legacy_export_matches(entry, key, saved)]
                    for _, entry in resources}
@@ -1570,6 +1606,7 @@ def inspect(job):
                         row['materialType'] = entry['materialType']
             elif previous:
                 row.update(action='restore')
+            check_weapon_static_target(entry, row, obj, previous, planned_statics)
             if (previous.get('linkedSkeletonPath') and entry.get('config', {}).get('ownSkeleton')
                     and not entry.get('config', {}).get('skeletonOverride')
                     and same_ue_package(previous.get('targetPath'), entry.get('targetPath'))
@@ -2439,6 +2476,8 @@ def apply_job(job):
                 assethive_shared_references.preflight(writable, shared_api)
                 destination = row.get('path', entry['targetPath']).split('.')[0]
                 obj = load(destination)
+                if row.get('path') and not obj and weapon_static_peer(entry, destination):
+                    raise RuntimeError('原有武器静态模型已不可用，停止新建，请重新检查。')
                 if decision == 'adopt':
                     destination, obj = relocate_resource(obj, destination, entry['targetPath'])
                 if row['action'] in ('renamed', 'updatedRenamed'):
@@ -2554,6 +2593,14 @@ def apply_job(job):
                             apply_texture(obj, entry)
                             timings['textureSettingsMs'] += round((time.perf_counter() - stage) * 1000)
                     elif entry['kind'] in ('staticMesh', 'skeletalMesh'):
+                        peer = weapon_static_peer(entry, destination)
+                        if peer:
+                            if not isinstance(obj, unreal.StaticMesh) or not same_ue_package(object_path(obj), destination):
+                                raise RuntimeError('武器静态模型导入位置与确认位置不一致，请重新检查。')
+                            other = load(peer)
+                            if (other and isinstance(other, unreal.StaticMesh) and same_ue_package(object_path(other), peer)
+                                    and not same_ue_package(row.get('weaponStaticPeer'), peer)):
+                                raise RuntimeError('武器静态模型重复，导入期间发现额外模型。请先检查来源和引用，勿一并提交。\n' + peer)
                         if entry['kind'] == 'skeletalMesh':
                             complete_rig_import_materials(obj, entry, prior_rig_bindings, records, by_key, resolved, supplemental_rows, row['assetId'])
                             row['materialBindings'] = entry.get('materialBindings', [])

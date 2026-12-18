@@ -2,7 +2,13 @@
 
 Download the plugin from [Releases](https://github.com/Biscuits-Lab/AssetHivePlugin/releases).
 
-The current source version is **1.2.29**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
+The current source version is **1.2.30**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
+
+## 1.2.30
+
+- Check for extra weapon static meshes in the same folder. Update the confirmed mesh in place and stop when the target is ambiguous.
+- Support multiple AI Blockout material groups and preserve artist assignments when switching to production materials.
+- Keep existing physics assets when updating linked meshes.
 
 ## 1.2.29
 
