@@ -53,6 +53,56 @@ class Asset:
 
 
 class SuitImportTests(unittest.TestCase):
+    def test_weapon_helper_case_only_rename_still_checks_package_boundary_type_and_owner(self):
+        root = '/Game/Characters/Weapon_PJZ/Sword/Sword004_Pojiu'
+        entry = {'targetPath': root + '/Mesh/SkeletalMesh/SK_Sword004_Pojiu'}
+        helper = root.replace('Pojiu', 'PoJiu') + '/Mesh/SkeletalMesh/SKEL_Sword004_PoJiu_Custom'
+        key = 'weapon:skeletalMesh:main:skeleton'
+        with patch.object(module, 'load', return_value=None):
+            self.assertIsNone(module.validate_weapon_helper(entry, helper, key, Asset))
+            self.assertIsNone(module.validate_weapon_helper(entry, helper + '_Physics', key, Asset))
+            for path in (helper.replace('PoJiu/', 'PoJiu2/'), helper.replace('004', '006'),
+                         helper.replace('/Mesh/', '/../'), helper.replace('/Mesh/', '//'),
+                         helper.replace('/Mesh/', '/..\\Other/')):
+                with self.assertRaisesRegex(RuntimeError, '不属于当前武器'):
+                    module.validate_weapon_helper(entry, path, key, Asset)
+        obj = Asset(key, helper, {})
+        with patch.object(module, 'load', return_value=obj):
+            self.assertIs(module.validate_weapon_helper(entry, helper, key, Asset), obj)
+            with self.assertRaisesRegex(RuntimeError, '名称已被占用'):
+                module.validate_weapon_helper(entry, helper, key, str)
+            with self.assertRaisesRegex(RuntimeError, '名称已被占用'):
+                module.validate_weapon_helper(entry, helper, 'another:mesh:skeleton', Asset)
+
+    def test_path_only_link_reuses_rig_on_resolved_mesh_but_respects_user_override(self):
+        base = '/Game/Characters/Weapon_PJZ/Sword/Sword004_Pojiu/Mesh/SkeletalMesh'
+        path = base + '/SK_Sword004_Pojiu'
+        prior = {'associationExistingPath': path, 'associationCanonicalPath': path, 'pathOnly': True}
+        rig = Asset('', '/Game/Characters/Weapon_PJZ/0_Common/SKEL/SKEL_Weapon.SKEL_Weapon', {})
+        mesh = Asset('', path, {})
+        mesh.get_editor_property = lambda key: {'skeleton': rig, 'physics_asset': None}[key]
+        def make():
+            return {'kind': 'skeletalMesh', 'targetPath': path.replace('Pojiu','PoJiu'),
+                    'skeletonPath': base + '/SKEL_Proposed', 'config': {'family':'weapon','ownSkeleton':True}}
+        catalog = types.SimpleNamespace(get_link_skeleton_bones=lambda _: '[{"name":"WP_root","parent":""}]')
+        with patch.object(module, 'load', return_value=mesh), patch.object(module.unreal, 'SkeletalMesh', Asset, create=True), \
+                patch.object(module.unreal, 'AssetHiveModelCatalogLibrary', catalog, create=True):
+            entry = make()
+            module.preserve_existing_character_layout(entry, prior, path)
+            self.assertEqual(entry['skeletonPath'], rig.path.split('.')[0])
+            self.assertEqual(entry['targetBones'][0]['name'], 'WP_root')
+            self.assertFalse(entry['config']['ownSkeleton'])
+            self.assertFalse(entry['config']['createPhysicsAsset'])
+            self.assertEqual(entry['config']['physicsAssetPath'], '')
+            for mode in ('create', 'existing'):
+                explicit = make()
+                explicit['config']['skeletonOverride'] = mode
+                module.preserve_existing_character_layout(explicit, prior, path)
+                self.assertEqual(explicit['skeletonPath'], base + '/SKEL_Proposed')
+            other = make()
+            module.preserve_existing_character_layout(other, prior, path.replace('004','005'))
+            self.assertNotIn('linkedSkeletonPath', other)
+
     def test_static_reimport_cannot_reuse_a_display_slot_with_a_new_imported_name(self):
         def slot(imported):
             return types.SimpleNamespace(material_slot_name='MI_Male01_foot',

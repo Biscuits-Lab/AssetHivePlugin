@@ -221,15 +221,24 @@ def preserve_existing_character_layout(entry, previous, resolved_path=None):
             and not same_ue_package(resolved_path, previous['associationExistingPath'])):
         return
     associated = (previous.get('associationCanonicalPath'), previous.get('associationExistingPath'))
-    if previous.get('associationCanonicalPath') and any(entry.get(field) in associated for field in ('targetPath', 'weaponPreviousPath', 'familyCanonicalPath')) and previous.get('associationExistingPath'):
+    if all(associated) and any(same_ue_package(entry.get(field), saved) for field in ('targetPath', 'weaponPreviousPath', 'familyCanonicalPath') for saved in associated):
         entry['associationCanonicalPath'] = previous['associationCanonicalPath']
         entry['associationExistingPath'] = previous['associationExistingPath']
         entry['targetPath'] = previous['associationExistingPath']
         if entry['kind'] == 'skeletalMesh' and not entry.get('config', {}).get('skeletonOverride'):
-            entry['skeletonPath'] = previous.get('linkedSkeletonPath') or previous.get('skeletonPath', entry.get('skeletonPath'))
+            # A location-only link need not contain rig information. The resolved
+            # mesh can already use a shared skeleton outside the weapon folder.
+            mesh = load(resolved_path) if resolved_path else None
+            skeleton = mesh.get_editor_property('skeleton') if isinstance(mesh, getattr(unreal, 'SkeletalMesh', ())) else None
+            physics = mesh.get_editor_property('physics_asset') if skeleton else None
+            if skeleton:
+                entry['linkedCanonicalSkeletonPath'] = entry.get('skeletonPath', '')
+                entry['skeletonPath'] = entry['linkedSkeletonPath'] = object_path(skeleton).split('.', 1)[0]
+            else:
+                entry['skeletonPath'] = previous.get('linkedSkeletonPath') or previous.get('skeletonPath', entry.get('skeletonPath'))
             entry['config'] = {**entry['config'], 'ownSkeleton': False, 'createPhysicsAsset': False,
-                               'physicsAssetPath': previous.get('config', {}).get('physicsAssetPath', '')}
-            skeleton = load(entry['skeletonPath'])
+                               'physicsAssetPath': object_path(physics).split('.', 1)[0] if skeleton else previous.get('config', {}).get('physicsAssetPath', '')}
+            skeleton = skeleton or load(entry['skeletonPath'])
             if skeleton:
                 entry['targetBones'] = json.loads(unreal.AssetHiveModelCatalogLibrary.get_link_skeleton_bones(skeleton))
         return
@@ -725,8 +734,9 @@ def owned_skeleton_entry(entry):
 
 
 def validate_weapon_helper(entry, path, key, expected_type, deleted_owners=()):
-    root = entry['targetPath'].split('/Mesh/')[0].split('/Material/')[0]
-    if not path.startswith(root + '/') or any(p in ('', '.', '..') for p in path[1:].split('/')):
+    root = re.split(r'/(?:Mesh|Material)/', entry['targetPath'], maxsplit=1, flags=re.IGNORECASE)[0]
+    if (not path or not path.casefold().startswith(root.casefold() + '/') or '\\' in path
+            or any(p in ('', '.', '..') for p in path[1:].split('/'))):
         raise RuntimeError('武器依赖路径不属于当前武器：' + path)
     obj = load(path)
     if obj:
