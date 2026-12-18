@@ -22,6 +22,7 @@ MONSTER_CLOTH_TEMPLATE = '/Game/MaterialLibrary/Character/Common/M_Char_Monster_
 MONSTER_SKIN_TEMPLATE = '/Game/MaterialLibrary/Character/Common/M_Char_Monster_skin'
 TEMPLATE = '/Game/MaterialLibrary/Character/MI_Suit_ComplexShading/'
 SHARED_BLOCKOUT_PARENT = '/Game/MaterialLibrary/Character/Common/M_Blockout_AITex'
+SHARED_BLOCKOUT_FAMILIES = frozenset(('suit', 'monster', 'npc', 'weapon', 'item'))
 SHARED_BLOCKOUT_PARAMETERS = {
 	'D': 'Blockout_Basecolor', 'N': 'Blockout_Normal', 'ORM': 'Blockout_ORM', 'A': 'Blockout_Alpha',
 }
@@ -610,7 +611,8 @@ def weapon_entry(entry):
 
 
 def item_material_entry(entry):
-    return entry.get('config', {}).get('family') == 'item'
+    config = entry.get('config', {})
+    return config.get('family') == 'item' and config.get('materialRole') != 'sharedBlockout'
 
 
 def item_parent(entry):
@@ -647,7 +649,7 @@ def deferred_item_material_conflicts(obj, entry):
 
 def weapon_material_entry(entry):
     config = entry.get('config', {})
-    return weapon_entry(entry) or (config.get('family') in ('monster', 'npc') and config.get('materialRole') == 'monsterWeapon')
+    return (weapon_entry(entry) and config.get('materialRole') != 'sharedBlockout') or (config.get('family') in ('monster', 'npc') and config.get('materialRole') == 'monsterWeapon')
 
 
 def monster_material_entry(entry):
@@ -683,6 +685,17 @@ def weapon_physics_for_import(entry, mesh):
     # Keep existing, possibly hand-tuned or shared physics exactly as assigned.
     assigned = mesh.get_editor_property('physics_asset') if mesh else None
     return assigned or load(entry['config'].get('physicsAssetPath', ''))
+
+
+def reuses_assigned_physics(entry):
+    """Reuse only this mesh's existing assignment. An unrelated path still blocks creation."""
+    mesh = load(entry['targetPath'])
+    if not isinstance(mesh, unreal.SkeletalMesh) or not hasattr(mesh, 'get_editor_property'):
+        return False
+    assigned = mesh.get_editor_property('physics_asset')
+    return (isinstance(assigned, unreal.PhysicsAsset)
+            and same_ue_package(object_path(assigned), entry['config'].get('physicsAssetPath', ''))
+            and not EAL.get_metadata_tag(assigned, KEY))
 
 
 def save_weapon_physics(entry, mesh, previous_physics):
@@ -992,7 +1005,7 @@ def normalize_shared_blockout(job):
 
 def shared_blockout_mesh(entry, planned):
 	cfg = entry.get('config', {})
-	if (entry.get('kind') != 'staticMesh' or cfg.get('family') != 'suit'
+	if (entry.get('kind') != 'staticMesh' or cfg.get('family') not in SHARED_BLOCKOUT_FAMILIES
 			or cfg.get('materialMode') != 'blockout' or cfg.get('blockoutVariant') != 'shared'):
 		return False
 	return any(planned.get(key, {}).get('config', {}).get('materialRole') == 'sharedBlockout'
@@ -1036,7 +1049,7 @@ def retiring_blockout_materials(suit, entry, obj):
 
 def validate_shared_blockout(entry):
 	config = entry['config']
-	if config.get('family') != 'suit' or config.get('parentPath') != SHARED_BLOCKOUT_PARENT:
+	if config.get('family') not in SHARED_BLOCKOUT_FAMILIES or config.get('parentPath') != SHARED_BLOCKOUT_PARENT:
 		raise RuntimeError('共享贴图 Blockout 需要指定 M_Blockout_AITex')
 	if not config.get('virtualTexture') or not entry.get('textures', {}).get('D'):
 		raise RuntimeError('共享贴图 Blockout 需要 VT 贴图和 D 底色')
@@ -1121,7 +1134,7 @@ def validate_entry(entry, deleted_owners=()):
             entry['targetBones'] = json.loads(catalog.get_link_skeleton_bones(skeleton))
         if not owned and not isinstance(skeleton, unreal.Skeleton):
             raise RuntimeError('请指定有效的已有 Skeleton；此 SK 暂不导入')
-        if weapon_physics_enabled(entry):
+        if weapon_physics_enabled(entry) and not reuses_assigned_physics(entry):
             validate_weapon_helper(entry, entry['config'].get('physicsAssetPath', ''), entry['key'] + ':physics', unreal.PhysicsAsset, deleted_owners)
         target = {bone['name'].lower(): bone['parent'].lower() for bone in entry.get('targetBones', [])}
         source_bones = native_source_skeleton_bones(entry)
@@ -1342,6 +1355,27 @@ def associated_directory_is_local(canonical, existing):
             root += '/Mesh/' + remainder.split('/', 1)[0]
         return existing.casefold().startswith(root.casefold() + '/')
     return canonical.rsplit('/', 1)[0].casefold() == existing.rsplit('/', 1)[0].casefold()
+
+
+def formal_blockout_repairs(entry, obj, planned):
+    """Only replace the same character's generated color slots with a planned production MI."""
+    if (entry.get('kind') != 'staticMesh' or entry.get('config', {}).get('family') not in ('monster', 'npc')
+            or entry.get('config', {}).get('materialMode') == 'blockout' or not hasattr(obj, 'get_editor_property')):
+        return {}
+    repairs = {}
+    prefix = entry['key'].split(':', 1)[0] + ':'
+    for slot in obj.get_editor_property('static_materials'):
+        name = slot_name(slot)
+        key = entry.get('materials', {}).get(name)
+        target = planned.get(key, {})
+        if not slot.material_interface or target.get('kind') != 'material' or target.get('config', {}).get('blockoutMaterial'):
+            continue
+        old = receipt(slot.material_interface)
+        owner = str(EAL.get_metadata_tag(slot.material_interface, KEY) or '')
+        if (owner.startswith(prefix) and ':blockout:' in owner and old.get('key') == owner
+                and old.get('config', {}).get('blockoutMaterial')):
+            repairs[name] = key
+    return repairs
 
 
 def inspect(job):
@@ -1565,7 +1599,7 @@ def inspect(job):
                         entry['skeletonImportRequired'] = False
             known_existing = preserve_materials and existing_materials.known(entry, obj, previous, association_api)
             blockout = (not job.get('associationSync') and obj and entry['kind'] == 'staticMesh'
-                        and entry.get('config', {}).get('family') == 'suit'
+                        and entry.get('config', {}).get('family') in SHARED_BLOCKOUT_FAMILIES
                         and entry['config'].get('materialMode') == 'blockout')
             prior_ai = blockout and blockout_stage_receipt(obj, previous).get('config', {}).get('blockoutVariant') == 'shared'
             if prior_ai and entry['config'].get('blockoutVariant') != 'shared':
@@ -1577,8 +1611,14 @@ def inspect(job):
                     row['replacingBlockout'] = sorted(retiring)
                     for old_key, item in retiring.items():
                         replacing.setdefault(old_key, (item, set()))[1].add(entry['key'])
+            repairs = formal_blockout_repairs(entry, obj, planned) if obj and not job.get('associationSync') else {}
             if known_existing and not upgrade:
                 existing_materials.preserve_slots(entry, obj, association_api)
+            if repairs:
+                entry['materials'].update(repairs)
+                for slot in repairs:
+                    entry.get('externalMaterials', {}).pop(slot, None)
+                row['repair'] = sorted(repairs)
             if known_existing and entry.get('kind') == 'material':
                 additions = existing_materials.missing_texture_bindings(obj, entry, association_api, previous)
                 owner = str(EAL.get_metadata_tag(obj, KEY) or '')
@@ -1739,7 +1779,7 @@ def inspect(job):
             slots = obj.get_editor_property('static_materials' if entry['kind'] == 'staticMesh' else 'materials')
             # The mapping is already validated. An empty slot needs repair even
             # when its material still exists; do not overwrite nonempty UE edits.
-            repair = [mapped_slot_name(slot_name(slot), entry) for slot in slots
+            repair = list(row.get('repair', [])) + [mapped_slot_name(slot_name(slot), entry) for slot in slots
                       if not slot.material_interface and
                       (entry.get('materials', {}).get(mapped_slot_name(slot_name(slot), entry))
                        or entry.get('externalMaterials', {}).get(mapped_slot_name(slot_name(slot), entry)))]
@@ -2078,7 +2118,7 @@ def import_file(entry, destination):
         else:
             options.static_mesh_import_data.combine_meshes = True
             options.static_mesh_import_data.auto_generate_collision = False
-            if (previous_model and entry.get('config', {}).get('family') == 'suit'
+            if (previous_model and entry.get('config', {}).get('family') in SHARED_BLOCKOUT_FAMILIES
                     and entry['config'].get('materialMode') == 'blockout'
                     and entry['config'].get('blockoutVariant') == 'shared'):
                 options.set_editor_property('reset_to_fbx_on_material_conflict', True)
@@ -2523,7 +2563,7 @@ def apply_job(job):
                         slots = obj.get_editor_property(prop)
                         for index, slot in enumerate(slots):
                             name = mapped_slot_name(slot_name(slot), entry)
-                            if str(slot.material_slot_name) in old_materials and name not in entry.get('auxiliarySlots', []) and name not in row.get('repair', []) and name not in entry.get('publicMaterialChangedSlots', []) and not adopt_item_materials and not entry.get('adoptStaticMaterials') and decision != 'applyMapping' and entry.get('config', {}).get('materialMode') != 'blockout' and (old_config or {}).get('materialMode') != 'blockout':
+                            if old_materials.get(str(slot.material_slot_name)) and name not in entry.get('auxiliarySlots', []) and name not in row.get('repair', []) and name not in entry.get('publicMaterialChangedSlots', []) and not adopt_item_materials and not entry.get('adoptStaticMaterials') and decision != 'applyMapping' and entry.get('config', {}).get('materialMode') != 'blockout' and (old_config or {}).get('materialMode') != 'blockout':
                                 slot.material_interface = old_materials[str(slot.material_slot_name)]
                             elif name in entry['materials']:
                                 slot.material_interface = resolved[entry['materials'][name]]
@@ -2676,6 +2716,7 @@ def suit_status(job):
         capabilities.append('characterSharedTextureAdditionsV1')
         capabilities.append('characterResourceRemovalsV1')
         capabilities.append('characterSharedBlockoutReplaceV1')
+        capabilities.append('characterSharedBlockoutFamiliesV1')
         return {'entries': [], 'capabilities': capabilities}
     if job.get('materialStageProbe'):
         from types import SimpleNamespace

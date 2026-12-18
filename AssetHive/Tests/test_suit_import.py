@@ -53,6 +53,35 @@ class Asset:
 
 
 class SuitImportTests(unittest.TestCase):
+    def test_only_replace_our_own_generated_blockout_when_promoting_a_weapon(self):
+        key = 'monster:staticMesh:axe'
+        entry = dict(key=key, kind='staticMesh', config=dict(family='monster'),
+                     materials={'Axe': 'monster:material:axe'})
+        planned = {'monster:material:axe': dict(kind='material', config=dict(materialRole='monsterWeapon'))}
+        owner = 'monster:blockout:0123456789abcdef:mi'
+        previous = Asset(owner, '/Game/Test/MI_BO', dict(key=owner, config=dict(blockoutMaterial=dict(opacity=1))))
+        slot = types.SimpleNamespace(get_editor_property=lambda key: 'Axe', material_interface=previous)
+        mesh = types.SimpleNamespace(get_editor_property=lambda key: [slot])
+        self.assertEqual(module.formal_blockout_repairs(entry, mesh, planned), entry['materials'])
+        self.assertFalse(module.formal_blockout_repairs(entry, mesh, {}))
+        self.assertFalse(module.formal_blockout_repairs({**entry, 'key':'other:staticMesh:axe'}, mesh, planned))
+        self.assertFalse(module.formal_blockout_repairs({**entry, 'config':dict(family='npc',materialMode='blockout')}, mesh, planned))
+        slot.material_interface = Asset('', '/Game/Test/Artist', {})
+        self.assertFalse(module.formal_blockout_repairs(entry, mesh, planned))
+
+    def test_reuse_unowned_physics_only_when_already_assigned_at_this_path(self):
+        entry = dict(targetPath='/Game/Test/SK_Test', config=dict(physicsAssetPath='/Game/Test/PA_Test'))
+        existing = Asset('', '/Game/Test/PA_Test.PA_Test', {})
+        mesh = Asset('m:body', entry['targetPath'], {})
+        mesh.get_editor_property = lambda name: existing
+        with patch.object(module, 'load', return_value=mesh), patch.object(module.unreal, 'PhysicsAsset', Asset, create=True), patch.object(module.unreal, 'SkeletalMesh', Asset, create=True):
+            self.assertTrue(module.reuses_assigned_physics(entry))
+            existing.tags[module.KEY] = 'other:physics'
+            self.assertFalse(module.reuses_assigned_physics(entry))
+            existing.tags[module.KEY] = ''
+            entry['config']['physicsAssetPath'] = '/Game/Test/Other'
+            self.assertFalse(module.reuses_assigned_physics(entry))
+
     def test_shared_blockout_transition_requires_matching_clothing_instance(self):
         entry = dict(kind='staticMesh', config=dict(family='suit', materialMode='blockout', blockoutVariant='shared'),
                      materials={'MI_Blockout': 'suit:material:blockout'})
@@ -60,7 +89,15 @@ class SuitImportTests(unittest.TestCase):
         self.assertTrue(module.shared_blockout_mesh(entry, materials))
         self.assertFalse(module.shared_blockout_mesh(entry, {}))
         self.assertFalse(module.shared_blockout_mesh({**entry, 'kind':'skeletalMesh'}, materials))
-        for field, other in [('family','npc'), ('materialMode','formal'), ('blockoutVariant','original')]:
+        for family in ('monster', 'npc', 'item', 'weapon'):
+            changed = {**entry, 'config': {**entry['config'], 'family':family}}
+            self.assertTrue(module.shared_blockout_mesh(changed, materials))
+            self.assertFalse(module.shared_blockout_mesh(changed, {}))
+            shared = dict(config=dict(family=family, materialRole='sharedBlockout'))
+            self.assertFalse(module.item_material_entry(shared))
+            self.assertFalse(module.weapon_material_entry(shared))
+            self.assertFalse(module.monster_material_entry(shared))
+        for field, other in [('family','environment'), ('materialMode','formal'), ('blockoutVariant','original')]:
             changed = {**entry, 'config': {**entry['config'], field:other}}
             self.assertFalse(module.shared_blockout_mesh(changed, materials))
 
