@@ -1,5 +1,7 @@
 """状态协议回归；不启动 Unreal，不触碰正式资源。"""
 import json
+from pathlib import Path
+import tempfile
 import types
 import unittest
 from unittest.mock import patch
@@ -18,6 +20,35 @@ class CharacterStatusTests(unittest.TestCase):
                 patch.object(module, 'load', side_effect=AssertionError('status must not load assets')), \
                 patch.object(module, 'owned_objects', side_effect=AssertionError('status must not scan /Game')):
             return module.suit_status({'suits': suits})['entries']
+
+    def test_status_registry_cache_tracks_shared_overlay_and_imports(self):
+        import assethive_link_only as links
+        with tempfile.TemporaryDirectory() as folder:
+            shared, local, imports = [Path(folder) / name for name in ('Links.json', 'Links.local.json', 'SuitImports.json')]
+            shared.write_text(json.dumps({'a': {'assetId': 'A'}}), encoding='utf-8')
+            with patch.object(module, 'registry_path', return_value=str(imports)), \
+                    patch.object(links, 'shared_store_path', return_value=shared), \
+                    patch.object(links, 'store_path', return_value=local), \
+                    patch.object(links, 'read_links', wraps=links.read_links) as reads:
+                def snapshot():
+                    return module.read_registry(status_only=True)
+                first = snapshot()
+                for _ in range(115):
+                    self.assertIs(snapshot(), first)
+                self.assertEqual(reads.call_count, 1)
+                module.read_registry()['a']['assetId'] = 'mutated'
+                self.assertEqual(snapshot()['a']['assetId'], 'A')
+                shared.write_text(json.dumps({'a': {'assetId': 'Changed'}}), encoding='utf-8')
+                self.assertEqual(snapshot()['a']['assetId'], 'Changed')
+                local.write_text(json.dumps({'a': {'assetId': 'Local'}}), encoding='utf-8')
+                self.assertEqual(snapshot()['a']['assetId'], 'Local')
+                imports.write_text(json.dumps({'b': {'assetId': 'B'}}), encoding='utf-8')
+                self.assertIn('b', snapshot())
+                local.unlink()
+                self.assertEqual(snapshot()['a']['assetId'], 'Changed')
+                shared.write_text('{', encoding='utf-8')
+                with self.assertRaises(json.JSONDecodeError):
+                    snapshot()
 
     def test_shared_identity_returns_the_other_owners_registered_row(self):
         key, path = 'A:material:cloth', '/Game/Shared/MI_Cloth'

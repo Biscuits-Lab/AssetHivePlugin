@@ -96,8 +96,11 @@ TSharedRef<FJsonObject> AssetHiveSuitImport::Run(const TSharedRef<FJsonObject>& 
         Writer->WriteValue(Value); Writer->Close();
         return Encoded;
     };
-    const FString Command = FString::Printf(TEXT("import runpy; runpy.run_path(%s)['run_job_file'](%s, %s)"),
-        *Quote(Script), *Quote(Input), *Quote(Output));
+    // Reuse the editor's module only for read-only probes. Import jobs keep isolated globals.
+    const FString Command = Phase == TEXT("status")
+        ? FString::Printf(TEXT("import assethive_suit_import; assethive_suit_import.run_job_file(%s, %s)"), *Quote(Input), *Quote(Output))
+        : FString::Printf(TEXT("import runpy; runpy.run_path(%s)['run_job_file'](%s, %s)"),
+            *Quote(Script), *Quote(Input), *Quote(Output));
     FString Text;
     TSharedPtr<FJsonObject> Parsed;
     FSuitProgressLog ProgressLog(MoveTemp(Progress));

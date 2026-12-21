@@ -446,9 +446,30 @@ def registry_path():
     return os.path.join(unreal.Paths.project_saved_dir(), 'AssetHive', 'SuitImports.json')
 
 
-def read_registry():
+_status_cache = None
+
+
+def _registry_stamp(path):
+    if not path:
+        return None
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return (str(path), None)
+    return (str(path), info.st_mtime_ns, info.st_size, info.st_ino)
+
+
+def read_registry(status_only=False):
+    global _status_cache
     import assethive_link_only
     path = registry_path()
+    if status_only:
+        # Only suit_status uses the read-only snapshot. Send/association jobs mutate
+        # records and must always get their own freshly parsed dictionaries.
+        paths = (path, assethive_link_only.shared_store_path(), assethive_link_only.store_path())
+        stamp = tuple(map(_registry_stamp, paths))
+        if _status_cache and _status_cache[0] == stamp:
+            return _status_cache[1]
     records = {}
     if os.path.isfile(path):
         with open(path, encoding='utf-8') as source:
@@ -465,6 +486,10 @@ def read_registry():
     for record in records.values():
         record.pop('bones', None)
         record.pop('targetBones', None)
+    if status_only:
+        if tuple(map(_registry_stamp, paths)) != stamp:
+            raise RuntimeError('UE 关联记录正在更新，资源状态暂未核验')
+        _status_cache = stamp, records
     return records
 
 
@@ -2819,7 +2844,7 @@ def suit_status(job):
     library = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
     if not library or not hasattr(library, 'query_character_status_assets'):
         raise RuntimeError('请更新 AssetHive 插件并重启编辑器，以使用轻量资源状态检查')
-    registered = read_registry()
+    registered = read_registry(status_only=True)
     records = {}
     # 显式请求的共享 key 可以属于其他资产；不以当前主体前缀过滤或修改真实归属。
     # 无桌面回执时仅查询 UE 已登记记录，不从导出规则猜测身份。

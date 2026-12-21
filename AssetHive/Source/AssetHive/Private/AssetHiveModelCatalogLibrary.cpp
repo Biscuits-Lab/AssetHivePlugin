@@ -33,28 +33,47 @@ FString UAssetHiveModelCatalogLibrary::QueryCharacterStatusAssets(const TArray<F
 	else
 	{
 		const FName IdentityTag(TEXT("AssetHive.SuitKey"));
-		TMultiMap<FName, FString> Tags;
+		TSet<FString> Requested;
 		for (const FString& Key : Keys)
 		{
-			if (!Key.IsEmpty()) Tags.Add(IdentityTag, Key);
+			if (!Key.IsEmpty()) Requested.Add(Key);
 		}
-		TArray<FAssetData> Assets;
-		// 原生标签索引保留移动/复制后的身份发现，避免逐资产向 Python 展开整个 /Game。
-		if (Tags.Num() > 0) Registry.GetAssetsByTagValues(Tags, Assets);
+		TSet<FSoftObjectPath> Candidates;
+		if (!Requested.IsEmpty())
+		{
+			// Query the tag index once. A recursive /Game filter expands all package
+			// paths before tag filtering, so restrict the much smaller result here.
+			FARFilter Filter;
+			Filter.bIncludeOnlyOnDiskAssets = true;
+			Filter.TagsAndValues.Add(IdentityTag, TOptional<FString>());
+			TArray<FAssetData> Tagged;
+			if (!Registry.GetAssets(Filter, Tagged))
+			{
+				Result->SetStringField(TEXT("error"), TEXT("UE 资产标签查询失败，资源状态暂未核验"));
+			}
+			for (const FAssetData& Data : Tagged)
+			{
+				FString Key;
+				if (Data.GetTagValue(IdentityTag, Key) && Requested.Contains(Key)
+					&& Data.PackageName.ToString().StartsWith(TEXT("/Game/")))
+				{
+					Candidates.Add(Data.GetSoftObjectPath());
+				}
+			}
+		}
 		for (const FString& Path : Paths)
 		{
 			if (!Path.StartsWith(TEXT("/Game/"))) continue;
 			const FString ObjectPath = Path.Contains(TEXT(".")) ? Path : Path + TEXT(".") + FPackageName::GetLongPackageAssetName(Path);
-			const FAssetData Data = Registry.GetAssetByObjectPath(FSoftObjectPath(ObjectPath));
-			if (Data.IsValid()) Assets.Add(Data);
+			Candidates.Add(FSoftObjectPath(ObjectPath));
 		}
-		TSet<FString> Seen;
-		for (const FAssetData& Data : Assets)
+		for (const FSoftObjectPath& Object : Candidates)
 		{
+			// Exact lookups also cover unsaved edits and unstamped link-only assets.
+			const UPackage* Package = FindPackage(nullptr, *Object.GetLongPackageName());
+			const FAssetData Data = Registry.GetAssetByObjectPath(Object, !Package || !Package->IsDirty());
 			if (!Data.IsValid() || Data.IsRedirector()) continue;
 			const FString ObjectPath = Data.GetSoftObjectPath().ToString();
-			if (!ObjectPath.StartsWith(TEXT("/Game/")) || Seen.Contains(ObjectPath)) continue;
-			Seen.Add(ObjectPath);
 			const auto Row = MakeShared<FJsonObject>();
 			FString Key;
 			Data.GetTagValue(IdentityTag, Key);

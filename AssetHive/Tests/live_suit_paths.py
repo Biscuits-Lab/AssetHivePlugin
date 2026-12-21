@@ -38,7 +38,7 @@ try:
     assert str(unreal.EditorAssetLibrary.get_metadata_tag(obj, importer.KEY)) == key
     result['caseOnlyAdoption'] = applied['entries'][0]
     original_registry = importer.read_registry
-    importer.read_registry = lambda: {}
+    importer.read_registry = lambda status_only=False: {}
     status_job = {'suits': [{'assetId': suit['assetId'], 'entries': [
         {'key': key, 'path': source}, {'key': 'suit-path-regression:staticMesh:deleted', 'path': root + '/SM_Deleted'}]}]}
     status = importer.suit_status(status_job)
