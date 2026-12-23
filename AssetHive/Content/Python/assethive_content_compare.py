@@ -56,7 +56,9 @@ def mesh_changes(obj, entry, records, planned, api):
     expected = {'convert_scene': True, 'force_front_x_axis': False,
                 'import_translation': (0.0, 0.0, 0.0), 'import_rotation': (0.0, 0.0, 0.0), 'import_uniform_scale': 1.0}
     if skeletal:
-        expected.update(import_morph_targets=True, use_t0_as_ref_pose=False)
+        # use_t0_as_ref_pose is not compared: legacy imports and AssetHive's
+        # verified T0 imports are both valid, and older clients must not revert it.
+        expected.update(import_morph_targets=True)
     for name, value in expected.items():
         try:
             actual = data.get_editor_property(name)

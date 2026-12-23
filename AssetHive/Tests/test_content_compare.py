@@ -63,6 +63,19 @@ class ContentCompareTests(unittest.TestCase):
         self.api.imported_source_matches = lambda *args: False
         self.assertIsNone(module.mesh_changes(obj, entry, self.records, {}, self.api))
 
+    def test_skeletal_t0_reference_pose_is_valid_either_way(self):
+        obj = self.mesh()
+        self.mesh_props.update(import_morph_targets=True, use_t0_as_ref_pose=False)
+        data = obj.get_editor_property('asset_import_data')
+        skeletal = types.SimpleNamespace(get_editor_property=lambda name: {'asset_import_data': data, 'skeleton': '/Game/S.S',
+            'materials': obj.get_editor_property('static_materials')}[name])
+        entry = {'kind': 'skeletalMesh', 'skeletonPath': '/Game/S', 'materials': {'Body': 'material'}}
+        self.assertEqual(module.mesh_changes(skeletal, entry, self.records, {}, self.api), [])
+        self.assertEqual(module.mesh_changes(skeletal, {**entry, 'useT0AsRefPose': True}, self.records, {}, self.api), [])
+        self.mesh_props['use_t0_as_ref_pose'] = True
+        self.assertEqual(module.mesh_changes(skeletal, {**entry, 'useT0AsRefPose': True}, self.records, {}, self.api), [])
+        self.assertEqual(module.mesh_changes(skeletal, entry, self.records, {}, self.api), [])
+
     def test_missing_dependency_or_unknown_settings_never_claims_equality(self):
         entry = {'kind': 'staticMesh', 'materials': {'Body': 'missing'}}
         row = {'action': 'updated'}

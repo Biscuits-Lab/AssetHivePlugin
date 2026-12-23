@@ -2213,7 +2213,9 @@ def import_file(entry, destination):
         if skeletal:
             options.skeleton = load(entry['skeletonPath'])
             options.skeletal_mesh_import_data.set_editor_property('update_skeleton_reference_pose', False)
-            options.skeletal_mesh_import_data.set_editor_property('use_t0_as_ref_pose', False)
+            # AssetHive sets this only when the FBX scene pose equals every skin
+            # TransformLink, so broken BindPose nodes cannot misplace bones.
+            options.skeletal_mesh_import_data.set_editor_property('use_t0_as_ref_pose', bool(entry.get('useT0AsRefPose')))
             options.skeletal_mesh_import_data.set_editor_property('import_morph_targets', True)
         else:
             options.static_mesh_import_data.combine_meshes = True
