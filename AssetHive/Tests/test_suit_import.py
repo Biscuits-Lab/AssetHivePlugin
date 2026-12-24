@@ -1047,6 +1047,45 @@ class SuitImportTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 module.validate_entry(entry)
 
+    def test_item_opaque_master_and_legacy_clients(self):
+        self.assertEqual(module.ITEM_TEMPLATE, '/Game/MaterialLibrary/Character/Common/M_GamePlayItem_VT')
+        entry = dict(kind='material', config=dict(family='item', materialRole='gameplayItem',
+                     parentPath=module.LEGACY_ITEM_TEMPLATE), textures={'D': 'd'})
+        masked = dict(entry, textures={'A': 'mask'}, config=dict(entry['config'], parentPath=module.ITEM_MASKED_TEMPLATE))
+        other = dict(entry, config=dict(entry['config'], family='suit'))
+        custom = dict(entry, config=dict(entry['config'], parentPath='/Game/Artist'))
+        module.normalize_item_parent(dict(suits=[dict(entries=[entry, masked, other, custom])]))
+        self.assertEqual(entry['config']['parentPath'], module.ITEM_TEMPLATE)
+        self.assertEqual(masked['config']['parentPath'], module.ITEM_MASKED_TEMPLATE)
+        self.assertEqual(other['config']['parentPath'], module.LEGACY_ITEM_TEMPLATE)
+        self.assertEqual(custom['config']['parentPath'], '/Game/Artist')
+
+    def test_unnamed_item_slot_requires_one_unambiguous_static_slot(self):
+        config = dict(family='item', itemMaterialVersion=1)
+        entry = dict(kind='staticMesh', config=config, materials={'__DEFAULT': 'mi'})
+        grid = 'WorldGridMaterial'
+        self.assertEqual(module.mapped_slot_name(grid, entry, 1), '__DEFAULT')
+        self.assertEqual(module.mapped_slot_name(grid, entry, 2), grid)
+        self.assertEqual(module.mapped_slot_name(grid, entry), grid)
+        self.assertEqual(module.mapped_slot_name('Artist', entry, 1), 'Artist')
+        for change in (dict(kind='skeletalMesh'), dict(config=dict(config, family='suit')),
+                       dict(config=dict(config, deferMaterials=True)), dict(config=dict(config, materialMode='blockout')),
+                       dict(externalMaterials={'__DEFAULT': '/Game/MI'}), dict(materials={'__DEFAULT': 'mi', grid: 'other'})):
+            self.assertEqual(module.mapped_slot_name(grid, dict(entry, **change), 1), grid)
+
+    def test_manual_skeletal_lods_require_imported_render_data(self):
+        entry = dict(kind='skeletalMesh', config=dict(lodPolicy='artist-sk-v1', lodImportVersion=1,
+                                                     lodSources=[dict(index=1)]))
+        self.assertTrue(module.artist_skeletal_lods(entry))
+        self.assertFalse(module.skeletal_lods_paused(entry))
+        levels = [dict(index=i, triangles=100, source='imported') for i in range(2)]
+        module.verify_lod_report(entry, dict(levels=levels))
+        with self.assertRaises(RuntimeError):
+            module.verify_lod_report(entry, dict(levels=levels[:1]))
+        levels[1]['source'] = 'reduced'
+        with self.assertRaises(RuntimeError):
+            module.verify_lod_report(entry, dict(levels=levels))
+
     def test_fbx_slot_dot_sanitization_is_unique(self):
         entry = {'materials': {'Body.003': 'body'}}
         self.assertEqual(module.mapped_slot_name('Body_003', entry), 'Body.003')

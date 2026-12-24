@@ -19,7 +19,8 @@ ITEM_ROOT = '/Game/Items/ItemResource/'
 INTERACTABLE_ROOT = '/Game/Characters/Interactable/'
 # Keep existing associations and jobs from older clients valid.
 ITEM_ROOTS = (ITEM_ROOT, INTERACTABLE_ROOT, '/Game/Characters/GameplayItem/')
-ITEM_TEMPLATE = '/Game/MaterialLibrary/Character/Common/M_GamePlayItem_Base_VT'
+ITEM_TEMPLATE = '/Game/MaterialLibrary/Character/Common/M_GamePlayItem_VT'
+LEGACY_ITEM_TEMPLATE = '/Game/MaterialLibrary/Character/Common/M_GamePlayItem_Base_VT'
 ITEM_MASKED_TEMPLATE = '/Game/MaterialLibrary/Character/Common/M_GamePlayItem_Base_Masked_VT'
 MONSTER_CLOTH_TEMPLATE = '/Game/MaterialLibrary/Character/Common/M_Char_Monster_ComplexShading'
 MONSTER_SKIN_TEMPLATE = '/Game/MaterialLibrary/Character/Common/M_Char_Monster_skin'
@@ -95,11 +96,18 @@ def refresh_reimported_sections(mesh):
                 return
 
 
-def mapped_slot_name(name, entry):
-    """Resolve UE FBX dot/space sanitization only for one source slot."""
+def mapped_slot_name(name, entry, slot_count=None):
+    """Map only unambiguous FBX slots, including an unnamed single Item slot."""
     names = set(entry.get('materials', {})) | set(entry.get('externalMaterials', {}))
     if name in names:
         return name
+    config = entry.get('config', {})
+    if (name == 'WorldGridMaterial' and slot_count == 1 and names == {'__DEFAULT'}
+            and entry.get('kind') == 'staticMesh' and config.get('family') == 'item'
+            and config.get('itemMaterialVersion') and not config.get('deferMaterials')
+            and config.get('materialMode') != 'blockout'
+            and bool(entry.get('materials')) != bool(entry.get('externalMaterials'))):
+        return '__DEFAULT'
     matches = [source for source in names if re.sub(r'[.\s]', '_', source).casefold() == name.casefold()]
     return matches[0] if len(matches) == 1 else name
 
@@ -709,6 +717,18 @@ def check_weapon_static_target(entry, row, obj, previous, planned_statics):
 def item_material_entry(entry):
     config = entry.get('config', {})
     return config.get('family') == 'item' and config.get('materialRole') != 'sharedBlockout'
+
+
+def normalize_item_parent(job):
+    # Older desktops send the retired opaque template. Normalize before
+    # comparison and validation, without touching custom or masked parents.
+    for suit in job.get('suits', []):
+        for entry in suit.get('entries', []):
+            config = entry.get('config', {})
+            if (entry.get('kind') == 'material' and config.get('family') == 'item'
+                    and config.get('materialRole') == 'gameplayItem' and 'A' not in entry.get('textures', {})
+                    and config.get('parentPath') == LEGACY_ITEM_TEMPLATE):
+                config['parentPath'] = ITEM_TEMPLATE
 
 
 def item_parent(entry):
@@ -1421,8 +1441,15 @@ def normalize_monster_weapon_names(job):
 CHARACTER_SK_LODS_ENABLED = False
 
 
+def artist_skeletal_lods(entry):
+    config = entry.get('config', {})
+    return (entry.get('kind') == 'skeletalMesh' and config.get('lodPolicy') == 'artist-sk-v1'
+            and config.get('lodImportVersion') == 1 and bool(config.get('lodSources'))
+            and not config.get('skinLodSource') and not config.get('lodReductionProfile'))
+
+
 def skeletal_lods_paused(entry):
-    return not CHARACTER_SK_LODS_ENABLED and entry.get('kind') == 'skeletalMesh'
+    return not CHARACTER_SK_LODS_ENABLED and entry.get('kind') == 'skeletalMesh' and not artist_skeletal_lods(entry)
 
 
 def normalize_character_lod_policy(job):
@@ -1485,6 +1512,7 @@ def inspect(job):
         return assethive_resource_removals.inspect(job, [], read_registry(), association_api)
     import assethive_existing_materials as existing_materials
     preserve_materials = bool(job.get('preserveExistingMaterials') and not job.get('associationSync'))
+    normalize_item_parent(job)
     normalize_character_lod_policy(job)
     normalize_shared_blockout(job)
     normalize_monster_weapon_names(job)
@@ -1798,7 +1826,8 @@ def inspect(job):
                             if lod_report.get('waitingForRig'):
                                 row['message'] = '等待新版骨骼模型：SM LOD1 与当前 SK LOD0 不匹配；旧 SK LOD1–5 已清理。新版 SK 发送后将使用已有 SM LOD1 自动生成。'
                             if (lod_report.get('pending') or lod_report.get('missingManual')) and row['action'] == 'unchanged':
-                                row.update(action='updated', message='将重新验证美术 LOD，并补齐自动减面等级')
+                                row.update(action='updated', message=('将导入随模型提供的独立骨骼 LOD' if artist_skeletal_lods(entry)
+                                                                   else '将重新验证美术 LOD，并补齐自动减面等级'))
                             elif lod_report.get('missing'):
                                 row['message'] = ('请补充美术 LOD1 后自动生成 LOD2–5；本次仍可发送已有模型' if entry.get('config', {}).get('lodPolicy') == 'lod1-reduction-v2'
                                                   else '未配置减面设置：' + '、'.join('LOD' + str(index) for index in lod_report['missing']) + '；本次仍可发送美术模型')
@@ -1879,10 +1908,13 @@ def inspect(job):
             slots = obj.get_editor_property('static_materials' if entry['kind'] == 'staticMesh' else 'materials')
             # The mapping is already validated. An empty slot needs repair even
             # when its material still exists; do not overwrite nonempty UE edits.
-            repair = list(row.get('repair', [])) + [mapped_slot_name(slot_name(slot), entry) for slot in slots
-                      if not slot.material_interface and
-                      (entry.get('materials', {}).get(mapped_slot_name(slot_name(slot), entry))
-                       or entry.get('externalMaterials', {}).get(mapped_slot_name(slot_name(slot), entry)))]
+            repair = list(row.get('repair', []))
+            for slot in slots:
+                name = mapped_slot_name(slot_name(slot), entry, len(slots))
+                placeholder = name == '__DEFAULT' and slot_name(slot) == 'WorldGridMaterial'
+                if (not slot.material_interface or (placeholder and is_default_mesh_material(slot.material_interface))) and (
+                        entry.get('materials', {}).get(name) or entry.get('externalMaterials', {}).get(name)):
+                    repair.append(name)
             repair += [slot_name(slot) for slot in slots
                        if slot_name(slot) in entry.get('publicMaterialChangedSlots', [])
                        and object_path(slot.material_interface) != object_path(load(entry.get('externalMaterials', {}).get(slot_name(slot))))]
@@ -1960,6 +1992,14 @@ def validate_lod_sources(entry):
 def lod_policy_report(obj, entry, regenerate=False, source_changed=True):
     if skeletal_lods_paused(entry):
         return None
+    if artist_skeletal_lods(entry):
+        manual = [0] + [source['index'] for source in entry['config']['lodSources']]
+        # Inspect actual render data. Never request reduction or SM-to-SK transfer.
+        report = json.loads(unreal.AssetHiveModelCatalogLibrary.complete_character_lods(obj, manual, False, False))
+        if report.get('error') or 'levels' not in report:
+            raise RuntimeError(report.get('error') or '请更新 UE 插件以核对手工 LOD')
+        return dict(policy='artist-sk-v1', levels=report['levels'], count=report['count'],
+                    missingManual=report.get('missingManual', []), automatic=[], pending=[], missing=[])
     policy = entry.get('config', {}).get('lodPolicy')
     if policy not in ('existing-settings-v1', 'lod1-reduction-v2'):
         return None
@@ -2029,6 +2069,13 @@ def lod_policy_report(obj, entry, regenerate=False, source_changed=True):
 def verify_lod_report(entry, report):
     if skeletal_lods_paused(entry):
         return None
+    if artist_skeletal_lods(entry):
+        levels = (report or {}).get('levels', [])
+        if (len(levels) != 1 + len(entry['config']['lodSources']) or report.get('missingManual')
+                or any(row.get('index') != i or row.get('triangles', 0) <= 0 or row.get('source') != 'imported'
+                       for i, row in enumerate(levels))):
+            raise RuntimeError('骨骼模型手工 LOD 数量、来源或三角面不匹配，请检查原始层级。')
+        return
     if report and report.get('waitingForRig'):
         if entry.get('kind') != 'skeletalMesh' or not entry.get('config', {}).get('skinLodSource') or report.get('count') != 1 or [r.get('index') for r in report.get('levels', [])] != [0]:
             raise RuntimeError('等待新版骨骼模型时必须仅保留 SK LOD0')
@@ -2111,7 +2158,9 @@ def apply_model_lods(obj, entry, previous=None):
     subsystem = unreal.get_editor_subsystem(subsystem_type) or unreal.get_default_object(subsystem_type)
     library = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
     old_levels = {source['index']: source.get('sourceHash') for source in (previous or {}).get('config', {}).get('lodSources', [])}
-    before = lod_policy_report(obj, entry) if adaptive else None
+    before = lod_policy_report(obj, entry) if adaptive or artist_skeletal_lods(entry) else None
+    if artist_skeletal_lods(entry) and subsystem.get_lod_count(obj) > len(levels) + 1:
+        raise RuntimeError('引擎有额外 LOD，保留现有层级，请先核对。')
     missing_manual = set((before or {}).get('missingManual', []))
     changed = []
     for source in levels:
@@ -2227,7 +2276,7 @@ def import_file(entry, destination):
                 options.static_mesh_import_data.set_editor_property('reorder_material_to_fbx_order', True)
         # Normalize each FBX source axis system, independent of editor import presets.
         mesh_import_data = options.skeletal_mesh_import_data if skeletal else options.static_mesh_import_data
-        mesh_import_data.set_editor_property('import_mesh_lods', not skeletal_lods_paused(entry))
+        mesh_import_data.set_editor_property('import_mesh_lods', not skeletal_lods_paused(entry) and not artist_skeletal_lods(entry))
         mesh_import_data.set_editor_property('convert_scene', True)
         mesh_import_data.set_editor_property('force_front_x_axis', False)
         task.options = options
@@ -2651,7 +2700,7 @@ def apply_job(job):
                             if entry.get('config', {}).get('lodReset'):
                                 EAL.set_metadata_tag(obj, 'AssetHive.LodReset', entry['config']['lodReset'])
                         timings['importMs'] += round((time.perf_counter() - stage) * 1000)
-                    elif entry['kind'] in ('staticMesh', 'skeletalMesh') and entry.get('config', {}).get('lodPolicy') == 'lod1-reduction-v2':
+                    elif entry['kind'] in ('staticMesh', 'skeletalMesh') and (entry.get('config', {}).get('lodPolicy') == 'lod1-reduction-v2' or artist_skeletal_lods(entry)):
                         # Material repair and a missing artist LOD can coexist.
                         apply_model_lods(obj, entry, receipt(obj, records.get(key)))
                     if entry['kind'] == 'texture':
@@ -2676,7 +2725,7 @@ def apply_job(job):
                         prop = 'static_materials' if entry['kind'] == 'staticMesh' else 'materials'
                         slots = obj.get_editor_property(prop)
                         for index, slot in enumerate(slots):
-                            name = mapped_slot_name(slot_name(slot), entry)
+                            name = mapped_slot_name(slot_name(slot), entry, len(slots))
                             old_material = old_materials.get(binding_identity(slot, entry['kind']))
                             if old_material and name not in entry.get('auxiliarySlots', []) and name not in row.get('repair', []) and name not in entry.get('publicMaterialChangedSlots', []) and not adopt_item_materials and not entry.get('adoptStaticMaterials') and decision != 'applyMapping' and entry.get('config', {}).get('materialMode') != 'blockout' and (old_config or {}).get('materialMode') != 'blockout':
                                 slot.material_interface = old_material
