@@ -18,10 +18,14 @@
 #include "Factories/FbxFactory.h"
 #include "Factories/ReimportFbxAnimSequenceFactory.h"
 #include "HAL/FileManager.h"
+#include "Framework/Application/SlateApplication.h"
+#include "Misc/CoreDelegates.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
+#include "Misc/ScopedCVar.h"
 #include "Misc/SecureHash.h"
+#include "Runtime/Launch/Resources/Version.h"
 #include "UObject/Package.h"
 #include "UObject/MetaData.h"
 #include "Serialization/JsonSerializer.h"
@@ -43,7 +47,51 @@ namespace
             && !Path.Contains(TEXT(".."));
     }
 
-    TSharedRef<FJsonObject> ImportOne(const TSharedRef<FJsonObject>& Entry, bool bValidateOnly = false)
+    struct FBatchDialogState
+    {
+        bool bHasConfirmedDialog = false;
+        bool bCanceledByUser = false;
+        TStrongObjectPtr<UFbxImportUI> ConfirmedOptions;
+        TStrongObjectPtr<UFbxAnimSequenceImportData> ConfirmedAnimData;
+        TMap<FString, USkeleton*> ConfirmedSkeletonByRequestedPath;
+        TArray<TStrongObjectPtr<USkeleton>> SkeletonGuards;
+    };
+
+    void CaptureConfirmedBatchSettings(
+        FBatchDialogState& State,
+        const FString& RequestedSkeletonKey,
+        UFbxImportUI* EffectiveUI,
+        UAnimSequence* Animation)
+    {
+        if (EffectiveUI)
+        {
+            State.ConfirmedOptions.Reset(DuplicateObject<UFbxImportUI>(EffectiveUI, GetTransientPackage()));
+        }
+        UFbxAnimSequenceImportData* SourceAnimData = Animation
+            ? Cast<UFbxAnimSequenceImportData>(Animation->AssetImportData)
+            : nullptr;
+        if (!SourceAnimData && EffectiveUI)
+        {
+            SourceAnimData = EffectiveUI->AnimSequenceImportData;
+        }
+        if (SourceAnimData)
+        {
+            UFbxAnimSequenceImportData* SavedData = DuplicateObject<UFbxAnimSequenceImportData>(SourceAnimData, GetTransientPackage());
+            SavedData->SourceData.SourceFiles.Reset();
+            State.ConfirmedAnimData.Reset(SavedData);
+        }
+        if (Animation)
+        {
+            if (USkeleton* ActualSkeleton = Animation->GetSkeleton())
+            {
+                State.SkeletonGuards.Emplace(ActualSkeleton);
+                State.ConfirmedSkeletonByRequestedPath.Add(RequestedSkeletonKey, ActualSkeleton);
+            }
+        }
+        State.bHasConfirmedDialog = true;
+    }
+
+    TSharedRef<FJsonObject> ImportOne(const TSharedRef<FJsonObject>& Entry, bool bValidateOnly = false, FBatchDialogState* BatchState = nullptr)
     {
         auto Result = MakeShared<FJsonObject>();
         FString Key, Name, Source, Target, SkeletonPath, Kind;
@@ -81,7 +129,19 @@ namespace
             || SampleRate != 60 || Length != TEXT("exportedTime") || Overwrite != TEXT("reimport"))
             return Fail(TEXT("不支持的动画导入设置，请更新 AssetHive"));
         const bool bShowDialog = Flag(Config, TEXT("showImportDialog"), true) && !IsRunningCommandlet();
-        USkeleton* Skeleton = SkeletonPath.IsEmpty() ? nullptr : LoadObject<USkeleton>(nullptr, *SkeletonPath, nullptr, LOAD_NoWarn | LOAD_Quiet);
+        const FString RequestedSkeletonKey = SkeletonPath.ToLower();
+        USkeleton* Skeleton = nullptr;
+        if (!bValidateOnly && BatchState)
+        {
+            if (USkeleton* const* ConfirmedSkeleton = BatchState->ConfirmedSkeletonByRequestedPath.Find(RequestedSkeletonKey))
+            {
+                Skeleton = *ConfirmedSkeleton;
+            }
+        }
+        if (!Skeleton && !SkeletonPath.IsEmpty())
+        {
+            Skeleton = LoadObject<USkeleton>(nullptr, *SkeletonPath, nullptr, LOAD_NoWarn | LOAD_Quiet);
+        }
         if (!Skeleton && (!SkeletonPath.IsEmpty() || !bShowDialog)) return Fail(TEXT("Skeleton 不存在：") + SkeletonPath);
         const FString ObjectPath = Target + TEXT(".") + Name;
         const FString TargetFilename = FPackageName::LongPackageNameToFilename(Target, FPackageName::GetAssetPackageExtension());
@@ -136,7 +196,13 @@ namespace
             return Result;
         }
 
-        TStrongObjectPtr<UFbxImportUI> Options(NewObject<UFbxImportUI>());
+        const bool bReuseBatchOptions = BatchState && BatchState->bHasConfirmedDialog;
+        const bool bPromptThisItem = AssetHiveAnimationImport::ShouldPromptForBatchEntry(
+            bShowDialog, bReuseBatchOptions, Existing != nullptr, Skeleton != nullptr);
+        TStrongObjectPtr<UFbxImportUI> Options(
+            bReuseBatchOptions && BatchState->ConfirmedOptions.IsValid()
+                ? DuplicateObject<UFbxImportUI>(BatchState->ConfirmedOptions.Get(), GetTransientPackage())
+                : NewObject<UFbxImportUI>());
         Options->bAutomatedImportShouldDetectType = false;
         Options->MeshTypeToImport = FBXIT_Animation;
         Options->OriginalImportType = FBXIT_Animation;
@@ -147,22 +213,30 @@ namespace
         Options->bImportTextures = false;
         Options->Skeleton = Skeleton;
         Options->OverrideAnimationName = Name;
-        UFbxAnimSequenceImportData* Data = Options->AnimSequenceImportData;
-        Data->AnimationLength = FBXALIT_ExportedTime;
-        Data->bUseDefaultSampleRate = false;
-        Data->CustomSampleRate = 60;
-        Data->bImportBoneTracks = Flag(Config, TEXT("importBoneTracks"), true);
-        Data->bImportCustomAttribute = Flag(Config, TEXT("importCustomAttribute"), true);
-        Data->bRemoveRedundantKeys = Flag(Config, TEXT("removeRedundantKeys"), false);
-        Data->bConvertScene = Flag(Config, TEXT("convertScene"), true);
-        Data->bForceFrontXAxis = false;
+        if (bReuseBatchOptions && BatchState->ConfirmedAnimData.IsValid())
+        {
+            Options->AnimSequenceImportData = DuplicateObject<UFbxAnimSequenceImportData>(BatchState->ConfirmedAnimData.Get(), Options.Get());
+            Options->AnimSequenceImportData->SourceData.SourceFiles.Reset();
+        }
+        else
+        {
+            UFbxAnimSequenceImportData* Data = Options->AnimSequenceImportData;
+            Data->AnimationLength = FBXALIT_ExportedTime;
+            Data->bUseDefaultSampleRate = false;
+            Data->CustomSampleRate = 60;
+            Data->bImportBoneTracks = Flag(Config, TEXT("importBoneTracks"), true);
+            Data->bImportCustomAttribute = Flag(Config, TEXT("importCustomAttribute"), true);
+            Data->bRemoveRedundantKeys = Flag(Config, TEXT("removeRedundantKeys"), false);
+            Data->bConvertScene = Flag(Config, TEXT("convertScene"), true);
+            Data->bForceFrontXAxis = false;
+        }
 
         TStrongObjectPtr<UAssetImportTask> Task(NewObject<UAssetImportTask>());
         Task->Filename = Source;
         Task->DestinationPath = FPackageName::GetLongPackagePath(Target);
         Task->DestinationName = Name;
         Task->Options = Options.Get();
-        Task->bAutomated = !bShowDialog;
+        Task->bAutomated = !bPromptThisItem;
         Task->bReplaceExisting = true;
         Task->bReplaceExistingSettings = true;
         Task->bSave = false;
@@ -182,46 +256,133 @@ namespace
             });
         ON_SCOPE_EXIT { FCoreUObjectDelegates::OnObjectConstructed.Remove(ConstructedHandle); };
         UAnimSequence* Animation = nullptr;
-        if (Existing)
         {
-            // Use the native animation reimporter and its result, rather than
-            // assuming success because the existing object can still be loaded.
-            TStrongObjectPtr<UReimportFbxAnimSequenceFactory> Factory(NewObject<UReimportFbxAnimSequenceFactory>());
-            Factory->AssetImportTask = Task.Get();
-            Factory->ImportUI = Options.Get();
-            Factory->SetAutomatedReimport(!bShowDialog);
-            Factory->SetForceShowDialog(bShowDialog);
-            auto* OldData = UFbxAnimSequenceImportData::GetImportDataForAnimSequence(Existing, nullptr);
-            const FString PreviousSource = OldData ? OldData->GetFirstFilename() : FString();
-            auto* PreviousBoneSettings = Existing->BoneCompressionSettings.Get();
-            auto* PreviousCurveSettings = Existing->CurveCompressionSettings.Get();
-            Existing->WaitOnExistingCompression();
-            Existing->BoneCompressionSettings = BoneSettings;
-            Existing->CurveCompressionSettings = CurveSettings;
-            Factory->SetReimportPaths(Existing, {Source});
-            const auto Status = Factory->Reimport(Existing);
-            Factory->CleanUp();
-            if (Status != EReimportResult::Succeeded)
+            // Keep animation imports on the legacy FBX factory so UFbxImportUI
+            // (including the pre-selected Skeleton and confirmed batch options)
+            // is honored consistently even when Interchange FBX is enabled.
+            FScopedCVar<int32> LegacyFbx(TEXT("Interchange.FeatureFlags.Import.FBX"), 0);
+            if (Existing)
             {
-                Factory->SetReimportPaths(Existing, {PreviousSource});
-                Existing->BoneCompressionSettings = PreviousBoneSettings;
-                Existing->CurveCompressionSettings = PreviousCurveSettings;
-                return Fail(TEXT("动画重新导入失败或已取消，请查看 UE Output Log"));
+                // Use the native animation reimporter and its result, rather than
+                // assuming success because the existing object can still be loaded.
+                TStrongObjectPtr<UReimportFbxAnimSequenceFactory> Factory(NewObject<UReimportFbxAnimSequenceFactory>());
+                Factory->AssetImportTask = Task.Get();
+                Factory->ImportUI = Options.Get();
+                Factory->SetAutomatedReimport(!bPromptThisItem);
+                Factory->SetForceShowDialog(bPromptThisItem);
+                auto* OldData = UFbxAnimSequenceImportData::GetImportDataForAnimSequence(Existing, nullptr);
+                const FString PreviousSource = OldData ? OldData->GetFirstFilename() : FString();
+                UAssetImportData* PreviousImportData = Existing->AssetImportData;
+                TStrongObjectPtr<UAssetImportData> PreviousImportDataGuard(PreviousImportData);
+                auto* PreviousBoneSettings = Existing->BoneCompressionSettings.Get();
+                auto* PreviousCurveSettings = Existing->CurveCompressionSettings.Get();
+                Existing->WaitOnExistingCompression();
+                Existing->BoneCompressionSettings = BoneSettings;
+                Existing->CurveCompressionSettings = CurveSettings;
+                if (bReuseBatchOptions && BatchState->ConfirmedAnimData.IsValid())
+                {
+                    auto* UpdatedData = DuplicateObject<UFbxAnimSequenceImportData>(BatchState->ConfirmedAnimData.Get(), Existing);
+                    if (PreviousImportData)
+                    {
+                        UpdatedData->SourceData = PreviousImportData->SourceData;
+                    }
+                    Existing->AssetImportData = UpdatedData;
+                }
+                Factory->SetReimportPaths(Existing, {Source});
+                const auto Status = Factory->Reimport(Existing);
+                if (Status == EReimportResult::Succeeded && BatchState && bPromptThisItem)
+                {
+                    UFbxImportUI* EffectiveUI = Factory->ImportUI;
+                    if (!EffectiveUI) EffectiveUI = Options.Get();
+                    CaptureConfirmedBatchSettings(*BatchState, RequestedSkeletonKey, EffectiveUI, Existing);
+                }
+                Factory->CleanUp();
+                if (Status != EReimportResult::Succeeded)
+                {
+                    Existing->AssetImportData = PreviousImportData;
+                    if (PreviousImportData)
+                    {
+                        Factory->SetReimportPaths(Existing, {PreviousSource});
+                    }
+                    Existing->BoneCompressionSettings = PreviousBoneSettings;
+                    Existing->CurveCompressionSettings = PreviousCurveSettings;
+                    if (BatchState && bPromptThisItem) BatchState->bCanceledByUser = true;
+                    return Fail(TEXT("动画重新导入失败或已取消，请查看 UE Output Log"));
+                }
+                Animation = Existing;
             }
-            Animation = Existing;
-        }
-        else
-        {
-            TStrongObjectPtr<UFbxFactory> Factory(NewObject<UFbxFactory>());
-            Factory->SetDetectImportTypeOnImport(false);
-            Factory->EnableShowOption();
-            Task->Factory = Factory.Get();
-            FModuleManager::LoadModuleChecked<FAssetToolsModule>(TEXT("AssetTools")).Get().ImportAssetTasks({Task.Get()});
-            Factory->CleanUp();
-            for (UObject* Object : Task->GetObjects())
-                if (auto* Imported = Cast<UAnimSequence>(Object); Imported && Imported->GetPathName() == ObjectPath)
-                    Animation = Imported;
-            if (!Animation) return Fail(TEXT("动画导入失败或已取消，请查看 UE Output Log"));
+            else
+            {
+                TStrongObjectPtr<UFbxFactory> Factory(NewObject<UFbxFactory>());
+                Factory->ImportUI = Options.Get();
+                Factory->SetDetectImportTypeOnImport(false);
+                if (bPromptThisItem)
+                {
+                    Factory->EnableShowOption();
+                }
+                // UFbxFactory::FactoryCreateFile resets FFbxImporter::ImportOptions before calling
+                // GetImportOptions(), which then overwrites ImportUI->Skeleton with NULL (or a
+                // folder-scanned skeleton) before opening SFbxOptionWindow. Restore the user's
+                // selected Skeleton once right before the modal FBX Import Options window is shown.
+                bool bRestoredModalSkeleton = false;
+                FDelegateHandle ModalSkeletonHandle;
+                if (bPromptThisItem && Skeleton)
+                {
+#if ENGINE_MAJOR_VERSION > 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 8)
+                    ModalSkeletonHandle = FCoreDelegates::PreSlateModalWithContext.AddLambda(
+                        [&bRestoredModalSkeleton, OptionsPtr = Options.Get(), Skeleton](const FCoreDelegates::FModalWindowContext& Context)
+                        {
+                            if (!bRestoredModalSkeleton && !Context.bIsSlowTaskWindow.Get(false) && IsInGameThread())
+                            {
+                                bRestoredModalSkeleton = true;
+                                OptionsPtr->Skeleton = Skeleton;
+                            }
+                        });
+#else
+                    if (FSlateApplication::IsInitialized())
+                    {
+                        ModalSkeletonHandle = FSlateApplication::Get().GetOnModalLoopTickEvent().AddLambda(
+                            [&bRestoredModalSkeleton, OptionsPtr = Options.Get(), Skeleton](float)
+                            {
+                                if (!bRestoredModalSkeleton && IsInGameThread())
+                                {
+                                    bRestoredModalSkeleton = true;
+                                    OptionsPtr->Skeleton = Skeleton;
+                                }
+                            });
+                    }
+#endif
+                }
+                ON_SCOPE_EXIT
+                {
+                    if (ModalSkeletonHandle.IsValid())
+                    {
+#if ENGINE_MAJOR_VERSION > 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 8)
+                        FCoreDelegates::PreSlateModalWithContext.Remove(ModalSkeletonHandle);
+#else
+                        if (FSlateApplication::IsInitialized())
+                        {
+                            FSlateApplication::Get().GetOnModalLoopTickEvent().Remove(ModalSkeletonHandle);
+                        }
+#endif
+                    }
+                };
+                Task->Factory = Factory.Get();
+                FModuleManager::LoadModuleChecked<FAssetToolsModule>(TEXT("AssetTools")).Get().ImportAssetTasks({Task.Get()});
+                for (UObject* Object : Task->GetObjects())
+                    if (auto* Imported = Cast<UAnimSequence>(Object); Imported && Imported->GetPathName() == ObjectPath)
+                        Animation = Imported;
+                if (Animation && BatchState && bPromptThisItem)
+                {
+                    CaptureConfirmedBatchSettings(*BatchState, RequestedSkeletonKey, Options.Get(), Animation);
+                }
+                Factory->CleanUp();
+                if (!Animation)
+                {
+                    if (BatchState && bPromptThisItem) BatchState->bCanceledByUser = true;
+                    return Fail(TEXT("动画导入失败或已取消，请查看 UE Output Log"));
+                }
+            }
         }
         // Wait before replacing settings used by the factory's async compression.
         Animation->WaitOnExistingCompression();
@@ -275,6 +436,11 @@ namespace
             Result->SetStringField(TEXT("skeletonPath"), Animation->GetSkeleton()->GetOutermost()->GetName());
         return Result;
     }
+}
+
+bool AssetHiveAnimationImport::ShouldPromptForBatchEntry(bool bShowDialog, bool bHasConfirmedDialog, bool bHasExistingAnimation, bool bHasResolvedSkeleton)
+{
+    return bShowDialog && (!bHasConfirmedDialog || (!bHasExistingAnimation && !bHasResolvedSkeleton));
 }
 
 TSharedRef<FJsonObject> AssetHiveAnimationImport::Run(const TSharedRef<FJsonObject>& Job, TFunction<void(int32, const FString&)> Progress)
@@ -378,13 +544,27 @@ TSharedRef<FJsonObject> AssetHiveAnimationImport::Run(const TSharedRef<FJsonObje
         return Result;
     }
     Entries.Reset();
+    FBatchDialogState BatchState;
     for (int32 Index = 0; Index < Animations->Num(); ++Index)
     {
         const auto Entry = (*Animations)[Index]->AsObject();
+        if (BatchState.bCanceledByUser)
+        {
+            auto Skipped = MakeShared<FJsonObject>();
+            FString Key, Target;
+            Entry->TryGetStringField(TEXT("key"), Key);
+            Entry->TryGetStringField(TEXT("targetPath"), Target);
+            Skipped->SetStringField(TEXT("key"), Key);
+            Skipped->SetStringField(TEXT("path"), Target);
+            Skipped->SetStringField(TEXT("status"), TEXT("skipped"));
+            Skipped->SetStringField(TEXT("message"), TEXT("已在导入窗口取消，未导入后续动画"));
+            Entries.Add(MakeShared<FJsonValueObject>(Skipped));
+            continue;
+        }
         FString Name;
         Entry->TryGetStringField(TEXT("name"), Name);
         Progress(FMath::RoundToInt(Index * 100.0 / Animations->Num()), TEXT("正在导入动画：") + Name);
-        const auto Row = ImportOne(Entry.ToSharedRef());
+        const auto Row = ImportOne(Entry.ToSharedRef(), false, &BatchState);
         Entries.Add(MakeShared<FJsonValueObject>(Row));
     }
     if (GEditor && !IsRunningCommandlet())

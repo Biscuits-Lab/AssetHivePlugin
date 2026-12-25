@@ -58,6 +58,12 @@ bool FAssetHiveAnimationImportTest::RunTest(const FString& Parameters)
     const auto NoProgress = [](int32, const FString&) {};
     auto Invalid = MakeShared<FJsonObject>();
     TestTrue(TEXT("Reject unsupported job before importing"), AssetHiveAnimationImport::Run(Invalid, NoProgress)->HasField(TEXT("error")));
+    TestTrue(TEXT("First batch entry prompts when dialog enabled"), AssetHiveAnimationImport::ShouldPromptForBatchEntry(true, false, false, true));
+    TestTrue(TEXT("First existing entry prompts when dialog enabled"), AssetHiveAnimationImport::ShouldPromptForBatchEntry(true, false, true, true));
+    TestFalse(TEXT("Subsequent new entry reuses confirmed batch options without prompting"), AssetHiveAnimationImport::ShouldPromptForBatchEntry(true, true, false, true));
+    TestFalse(TEXT("Subsequent reimport entry reuses confirmed batch options without prompting"), AssetHiveAnimationImport::ShouldPromptForBatchEntry(true, true, true, true));
+    TestTrue(TEXT("Subsequent new entry without any skeleton still prompts to pick one"), AssetHiveAnimationImport::ShouldPromptForBatchEntry(true, true, false, false));
+    TestFalse(TEXT("Automated import never prompts"), AssetHiveAnimationImport::ShouldPromptForBatchEntry(false, false, false, true));
     FString Source, Rig;
     if (!FParse::Value(FCommandLine::Get(), TEXT("AssetHiveAnimationValidationFbx="), Source)
         || !FParse::Value(FCommandLine::Get(), TEXT("AssetHiveAnimationValidationRig="), Rig))
