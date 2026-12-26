@@ -714,6 +714,49 @@ def check_weapon_static_target(entry, row, obj, previous, planned_statics):
     row['submissionWarnings'] = ['同目录另有静态模型 ' + peer + '。本次仅以 ' + path + ' 为目标。请检查额外模型的来源和引用，勿一并提交。']
 
 
+def item_static_mesh(job, entry):
+    return (entry['kind'] == 'staticMesh' and entry.get('config', {}).get('family') == 'item'
+            and not job.get('associationSync') and not job.get('linkOnly'))
+
+
+def item_collision_state(mesh):
+    editor = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
+    if not editor:
+        raise RuntimeError('无法读取道具简单碰撞，请在 UE 编辑器中重试。')
+    # UE counts boxes/spheres/capsules and convex hulls (including UCX) separately.
+    primitives = editor.get_simple_collision_count(mesh)
+    hulls = editor.get_convex_collision_count(mesh)
+    if min(primitives, hulls) < 0:
+        raise RuntimeError('无法检查道具碰撞：' + object_path(mesh))
+    simple_only = editor.get_collision_complexity(mesh) == unreal.CollisionTraceFlag.CTF_USE_SIMPLE_AS_COMPLEX
+    return editor, primitives + hulls, simple_only
+
+
+def item_collision_pending(mesh):
+    _, shapes, simple_only = item_collision_state(mesh)
+    return not shapes or not simple_only
+
+
+def ensure_item_collision(mesh):
+    editor, shapes, simple_only = item_collision_state(mesh)
+    if shapes and simple_only:
+        return
+    mesh.modify()
+    if not shapes:
+        # One inexpensive convex shape for pickups. Never clear a supplied UCX or hand-built primitive.
+        editor.add_simple_collisions(mesh, unreal.ScriptCollisionShapeType.NDOP26)
+        if not item_collision_state(mesh)[1]:
+            editor.add_simple_collisions(mesh, unreal.ScriptCollisionShapeType.BOX)
+        if not item_collision_state(mesh)[1]:
+            raise RuntimeError('未能生成道具简单碰撞：' + object_path(mesh))
+    if not simple_only:
+        body = mesh.get_editor_property('body_setup')
+        body.modify()
+        body.set_editor_property('collision_trace_flag', unreal.CollisionTraceFlag.CTF_USE_SIMPLE_AS_COMPLEX)
+    if item_collision_pending(mesh):
+        raise RuntimeError('道具简单碰撞校验失败：' + object_path(mesh))
+
+
 def item_material_entry(entry):
     config = entry.get('config', {})
     return config.get('family') == 'item' and config.get('materialRole') != 'sharedBlockout'
@@ -1922,6 +1965,8 @@ def inspect(job):
             row.update(action='updated', message='补充武器物理资产')
         elif repair:
             row.update(action='repair', repair=repair, message='补齐已管理的贴图或材质引用')
+        elif item_static_mesh(job, entry) and item_collision_pending(obj):
+            row.update(action='repair', repairItemCollisionOnly=True, message='补齐道具简单碰撞，保留模型和材质')
     import assethive_shared_references
     from types import SimpleNamespace
     shared_keys = {key for _, entry in resources for key in entry.get('sharedReferenceKeys', [])}
@@ -2601,7 +2646,7 @@ def apply_job(job):
                         raise RuntimeError('UE 材质在执行时缺失，请重新检查')
                     import assethive_existing_materials
                     assethive_existing_materials.apply_missing(obj, row.get('newTextureBindings', {}), resolved, shared_api)
-                elif row['action'] in ('unchanged', 'renamed', 'relinked'):
+                elif row['action'] in ('unchanged', 'renamed', 'relinked') or row.get('repairItemCollisionOnly'):
                     if not obj:
                         raise RuntimeError('UE 资产在执行时缺失')
                     if row['action'] in ('renamed', 'relinked') and entry['kind'] != 'material' and entry.get('sourcePath'):
@@ -2755,6 +2800,8 @@ def apply_job(job):
                         if helper and str(EAL.get_metadata_tag(helper, KEY)) == row['oldKey'] + ':' + suffix:
                             save(helper, {'key': key + ':' + suffix, 'kind': kind})
                 if row['action'] != 'unchanged':
+                    if item_static_mesh(job, entry):
+                        ensure_item_collision(obj)
                     synchronize_owned_helpers(entry, obj)
                 if entry['kind'] in ('staticMesh', 'skeletalMesh'):
                     verify_lod_report(entry, lod_policy_report(obj, entry))

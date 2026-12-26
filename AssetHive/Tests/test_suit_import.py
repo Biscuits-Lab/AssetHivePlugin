@@ -1370,6 +1370,63 @@ class SuitImportTests(unittest.TestCase):
         self.assertTrue(task.closed)
         self.assertEqual(sum(task.frames), task.work)
 
+    def test_item_simple_collision_generation_preserves_existing_shapes_and_is_idempotent(self):
+        from unittest.mock import Mock
+        mesh, body, editor = Mock(), Mock(), Mock()
+        mesh.get_path_name.return_value = '/Game/Test/SM_Item.SM_Item'
+        mesh.get_editor_property.return_value = body
+        flags = types.SimpleNamespace(CTF_USE_SIMPLE_AS_COMPLEX='simple')
+        shapes = types.SimpleNamespace(NDOP26='hull', BOX='box')
+        with patch.multiple(module.unreal, create=True, CollisionTraceFlag=flags, ScriptCollisionShapeType=shapes,
+                            StaticMeshEditorSubsystem=object, get_editor_subsystem=lambda _: editor):
+            for existing in ('hull', 'box', None):
+                editor.reset_mock()
+                editor.get_simple_collision_count.return_value = int(existing == 'box')
+                editor.get_convex_collision_count.return_value = int(existing == 'hull')
+                editor.get_collision_complexity.return_value = 'default'
+                editor.add_simple_collisions.side_effect = lambda obj, kind: setattr(editor.get_convex_collision_count, 'return_value', 1)
+                body.set_editor_property.side_effect = lambda prop, value: setattr(editor.get_collision_complexity, 'return_value', value)
+                module.ensure_item_collision(mesh)
+                module.ensure_item_collision(mesh)
+                self.assertFalse(module.item_collision_pending(mesh))
+                if existing:
+                    editor.add_simple_collisions.assert_not_called()
+                else:
+                    editor.add_simple_collisions.assert_called_once_with(mesh, 'hull')
+                editor.remove_collisions.assert_not_called()
+            editor.get_convex_collision_count.return_value = 0
+            editor.add_simple_collisions.side_effect = None
+            with self.assertRaisesRegex(RuntimeError, '未能生成'):
+                module.ensure_item_collision(mesh)
+            editor.add_simple_collisions.assert_called_with(mesh, 'box')
+
+    def test_item_collision_only_repairs_a_normal_send_without_reimport(self):
+        self.entry.update(kind='staticMesh', materials={}, externalMaterials={}, config={'family':'item'})
+        mesh = Asset(self.entry['key'], self.entry['targetPath'], self.entry)
+        mesh.get_editor_property = lambda prop: []
+        for job in ({'associationSync':True}, {'linkOnly':True}):
+            self.assertFalse(module.item_static_mesh(job, self.entry))
+        for kind, family in [('skeletalMesh','item'), ('staticMesh','weapon'), ('staticMesh','suit')]:
+            self.assertFalse(module.item_static_mesh({}, {'kind':kind, 'config':{'family':family}}))
+        with patch.object(module, 'lod_policy_report', return_value=None), patch.object(module, 'lod_reset_pending', return_value=False), \
+                patch.object(module, 'item_collision_pending', return_value=True) as pending:
+            result = self.inspect({mesh.path: mesh})
+            row = result['entries'][0]
+            self.assertEqual(row['action'], 'repair', row)
+            self.assertTrue(row['repairItemCollisionOnly'])
+            self.job['inspectToken'] = result['inspectToken']
+            with patch.object(module, 'inspect', return_value=result), patch.object(module, 'load', return_value=mesh), \
+                    patch.object(module, 'read_registry', return_value=self.records), patch.object(module, 'write_registry'), \
+                    patch.object(module, 'save') as save, patch.object(module, 'import_file') as importer, \
+                    patch.object(module, 'ensure_item_collision') as ensure, patch.object(module, 'source_control_issue', return_value=''):
+                applied = module.apply_job(self.job)['entries'][0]
+                self.assertEqual(applied['status'], 'success', applied)
+                importer.assert_not_called()
+                ensure.assert_called_once_with(mesh)
+                save.assert_called_once()
+            pending.return_value = False
+            self.assertEqual(self.inspect({mesh.path: mesh})['entries'][0]['action'], 'unchanged')
+
     def test_unchanged_mesh_repairs_empty_known_slot_when_material_still_exists(self):
         for kind in ('staticMesh', 'skeletalMesh'):
             for external in (False, True):
