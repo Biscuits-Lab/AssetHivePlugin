@@ -1988,6 +1988,18 @@ def inspect(job):
                 row['message'] = (row.get('message', '') + ' 本次会同步 ' + str(len(updates)) + ' 个模型或材质的共享引用，无需重新绑定。').strip()
         except Exception as error:
             row.update(status='blocked', message=str(error))
+    # Compute protection after repairs and conflict decisions, before hashing the plan.
+    import assethive_sk_inventory
+    for _, entry in resources:
+        row = row_by_key[entry['key']]
+        if entry['kind'] != 'skeletalMesh' or row['status'] in ('blocked', 'missing') or row['action'] in ('unchanged', 'retained', 'repair', 'renamed', 'relinked'):
+            continue
+        try:
+            model = load(row.get('path') or entry['targetPath'])
+            if model:
+                assethive_sk_inventory.protect_reimport(model, entry, row, receipt(model, records.get(entry['key'])), association_api)
+        except Exception as error:
+            row.update(status='blocked', message=str(error))
     current_keys = {entry['key'] for _, entry in resources}
     for suit in job['suits']:
         if suit.get('selectedSlot'):
@@ -2729,6 +2741,9 @@ def apply_job(job):
                         # Keep base geometry/skin for appearance and LOD-only updates.
                         prior = receipt(obj, records.get(key)) if obj else {}
                         lod_only = bool(obj and same_mesh_source(prior, entry) and not entry.get('skeletonParentChanges') and not row.get('repairImportSettings'))
+                        if obj and entry['kind'] == 'skeletalMesh' and not lod_only:
+                            import assethive_sk_inventory
+                            assethive_sk_inventory.protect_reimport(obj, entry, row, prior, shared_api)
                         reset = bool(obj and entry['kind'] in ('staticMesh', 'skeletalMesh') and lod_reset_pending(obj, entry))
                         if reset:
                             reset_model_lods(obj, entry)
@@ -2922,6 +2937,8 @@ def suit_status(job):
         library = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
         if library and hasattr(library, 'query_character_status_assets'):
             capabilities.append('characterStatusV3')
+        if library and hasattr(library, 'inspect_character_sk'):
+            capabilities.append('characterSkInventoryV1')
         if library and all(hasattr(library, name) for name in ('parse_link_mesh_source', 'release_link_mesh_source', 'reimport_linked_model', 'get_link_skeleton_bones', 'verify_groom_source', 'copy_groom_import_options')):
             capabilities.append('characterLinkOnlyV2')
         capabilities.append('characterPerModelStagesV1')
@@ -2932,6 +2949,10 @@ def suit_status(job):
         capabilities.append('characterSharedBlockoutFamiliesV1')
         capabilities.append('characterGameplayRootsV1')
         return {'entries': [], 'capabilities': capabilities}
+    if job.get('skInventory'):
+        from types import SimpleNamespace
+        import assethive_sk_inventory
+        return assethive_sk_inventory.inspect_targets(job, SimpleNamespace(**globals()))
     if job.get('materialStageProbe'):
         from types import SimpleNamespace
         import assethive_model_stages

@@ -15,6 +15,10 @@ public:
     UFUNCTION(BlueprintCallable, Category="AssetHive")
     static int32 GetCharacterLodQualityVersion() { return 1; }
 
+    // Observes the actual mesh. Never runs reduction, binding or reimport.
+    UFUNCTION(BlueprintCallable, Category="AssetHive")
+    static FString InspectCharacterSk(class USkeletalMesh* Model);
+
     UFUNCTION(BlueprintCallable, Category="AssetHive")
     static FString CompleteSkinnedLodsFromStatic(class USkeletalMesh* Model, const FString& SourcePath, const FString& SourceHash, int32 SourceLod, bool bRegenerate, const FString& SourceMaterialsJson = TEXT(""));
 
