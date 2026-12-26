@@ -2939,6 +2939,7 @@ def suit_status(job):
             capabilities.append('characterStatusV3')
         if library and hasattr(library, 'inspect_character_sk'):
             capabilities.append('characterSkInventoryV1')
+            capabilities.append('characterClothSourcesV1')
         if library and all(hasattr(library, name) for name in ('parse_link_mesh_source', 'release_link_mesh_source', 'reimport_linked_model', 'get_link_skeleton_bones', 'verify_groom_source', 'copy_groom_import_options')):
             capabilities.append('characterLinkOnlyV2')
         capabilities.append('characterPerModelStagesV1')
@@ -3021,6 +3022,10 @@ def run_job_file(input_path, output_path):
             from types import SimpleNamespace
             import assethive_public_materials
             result = assethive_public_materials.run(job, SimpleNamespace(**globals()))
+        elif job.get('phase') == 'clothSources':
+            from types import SimpleNamespace
+            import assethive_cloth_sources
+            result = assethive_cloth_sources.run(job, SimpleNamespace(**globals()))
         elif job.get('phase') == 'status':
             result = suit_status(job)
         elif job.get('phase') == 'inspect':

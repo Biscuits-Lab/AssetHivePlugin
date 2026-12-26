@@ -5,6 +5,12 @@
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetRegistry/IAssetRegistry.h"
 #include "ContentBrowserModule.h"
+#include "ContentBrowserMenuContexts.h"
+#include "Engine/SkeletalMesh.h"
+#include "HAL/PlatformProcess.h"
+#include "Misc/FileHelper.h"
+#include "Misc/SecureHash.h"
+#include "Serialization/JsonSerializer.h"
 #include "EditorFramework/AssetImportData.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/Texture.h"
@@ -427,6 +433,47 @@ void ShowUnusedAssetsDialog() {
   ExistingWindow = Window;
 }
 
+void RegisterClothSourceMenu(UToolMenus* Menus) {
+  UToolMenu* Menu = Menus->ExtendMenu(TEXT("ContentBrowser.AssetContextMenu.SkeletalMesh"));
+  Menu->AddDynamicSection(TEXT("AssetHiveCloth"), FNewToolMenuDelegate::CreateLambda([](UToolMenu* ContextMenu) {
+    const auto* Context = ContextMenu->FindContext<UContentBrowserAssetContextMenuContext>();
+    if (!Context || Context->SelectedAssets.Num() != 1) return;
+    const FAssetData& Asset = Context->SelectedAssets[0];
+    if (Asset.AssetClassPath != USkeletalMesh::StaticClass()->GetClassPathName()) return;
+    const FString Package = Asset.PackageName.ToString();
+    const FTCHARToUTF8 Utf8(*Package);
+    const FString Hash = FMD5::HashBytes(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length()).ToLower();
+    const FString Base = FPaths::ProjectSavedDir() / TEXT("AssetHive/Cloth") / Hash;
+    FString Text;
+    TSharedPtr<FJsonObject> Data;
+    FString Directory, Target;
+    if (!FFileHelper::LoadFileToString(Text, *(Base / TEXT("current.json"))) ||
+        !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Data) || !Data.IsValid() ||
+        !Data->TryGetStringField(TEXT("path"), Target) || !Target.StartsWith(Package + TEXT(".")) ||
+        !Data->TryGetStringField(TEXT("directory"), Directory) || Directory.Len() != 24) return;
+    for (TCHAR Ch : Directory) if (!FChar::IsHexDigit(Ch)) return;
+    const FString Folder = FPaths::ConvertRelativePathToFull(Base / Directory);
+    const TArray<TSharedPtr<FJsonValue>>* Files = nullptr;
+    if (!Data->TryGetArrayField(TEXT("files"), Files) || Files->IsEmpty()) return;
+    FString Tooltip;
+    for (const auto& File : *Files) {
+      const auto Row = File->AsObject();
+      FString Name, CA, Phys;
+      if (!Row || !Row->TryGetStringField(TEXT("name"), Name)) continue;
+      Row->TryGetStringField(TEXT("ca"), CA);
+      Row->TryGetStringField(TEXT("phys"), Phys);
+      Tooltip += Name + TEXT("  ·  ") + (CA.IsEmpty() ? TEXT("未关联 CA") : FPaths::GetBaseFilename(CA));
+      if (!Phys.IsEmpty()) Tooltip += TEXT("  ·  ") + FPaths::GetBaseFilename(Phys);
+      Tooltip += TEXT("\n");
+    }
+    auto& Section = ContextMenu->FindOrAddSection(TEXT("AssetHive"), FText::FromString(TEXT("Asset Hive")));
+    Section.AddMenuEntry(TEXT("AssetHiveOpenClothSources"),
+        FText::FromString(FString::Printf(TEXT("打开布料源 (%d)"), Files->Num())),
+        FText::FromString(Tooltip + TEXT("关联信息来自上次同步")), FSlateIcon(),
+        FUIAction(FExecuteAction::CreateLambda([Folder]() { FPlatformProcess::ExploreFolder(*Folder); })));
+  }));
+}
+
 void RegisterToolbarMenu() {
   static bool bRegistered = false;
 
@@ -445,6 +492,7 @@ void RegisterToolbarMenu() {
   RegisterAssetHiveStyle();
 
   FToolMenuOwnerScoped OwnerScope(GAssetHiveToolbarOwner);
+  RegisterClothSourceMenu(ToolMenus);
 
   const FName StatusBarToolBarName(TEXT("LevelEditor.StatusBar.ToolBar"));
   UToolMenu *StatusBarMenu = ToolMenus->ExtendMenu(StatusBarToolBarName);
