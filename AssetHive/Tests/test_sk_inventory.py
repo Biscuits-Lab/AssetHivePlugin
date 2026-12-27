@@ -33,6 +33,24 @@ class SkInventoryTests(unittest.TestCase):
             self.assertIn('重定向', rows[1]['error'])
             self.assertIn('请选择', rows[2]['error'])
 
+    def test_reimport_only_with_every_ca_and_marker(self):
+        wrapper = dict(guid='cape', ca='/Game/Cloth/CA_Cape.CA_Cape')
+        library = native([wrapper], [dict(guid='cape')])
+        library.process_character_cloth = lambda *_: None
+        api = SimpleNamespace(unreal=SimpleNamespace(AssetHiveModelCatalogLibrary=library),
+                              same_mesh_source=lambda *_: False)
+        delivery = dict(sk='SK_Upper', sources=[dict(name='CA_Cape.usd')])
+        row = dict(action='updated')
+        model = dict(name='SK_Upper')
+        with self.assertRaisesRegex(RuntimeError, '已保护'):
+            inventory.protect_reimport(Mesh(), model, row, {}, api, delivery)
+        delivery['pointSource'] = dict(name='SK_Upper.fbx')
+        inventory.protect_reimport(Mesh(), model, row, {}, api, delivery)
+        self.assertEqual(row['skInventory']['bindings'], [wrapper])
+        delivery['sources'] = [dict(name='CA_Other.usd')]
+        with self.assertRaisesRegex(RuntimeError, '已保护'):
+            inventory.protect_reimport(Mesh(), model, row, {}, api, delivery)
+
     def test_reimport_protected_even_if_reference_has_no_sections(self):
         for bindings, sections in [([dict(guid='cape')], [{}]), ([], [dict(guid='missing')]),
                                    ([], [dict(totalMappings=1)])]:

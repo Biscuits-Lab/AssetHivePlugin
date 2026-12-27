@@ -20,6 +20,9 @@ public:
     static FString InspectCharacterSk(class USkeletalMesh* Model);
 
     UFUNCTION(BlueprintCallable, Category="AssetHive")
+    static FString ProcessCharacterCloth(class USkeletalMesh* Model, const FString& RequestJson);
+
+    UFUNCTION(BlueprintCallable, Category="AssetHive")
     static FString CompleteSkinnedLodsFromStatic(class USkeletalMesh* Model, const FString& SourcePath, const FString& SourceHash, int32 SourceLod, bool bRegenerate, const FString& SourceMaterialsJson = TEXT(""));
 
     UFUNCTION(BlueprintCallable, Category="AssetHive")

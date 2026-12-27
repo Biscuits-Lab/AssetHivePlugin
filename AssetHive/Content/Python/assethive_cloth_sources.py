@@ -1,4 +1,4 @@
-"""Project-local USD sources. Never edit or reimport the artist's assets."""
+"""Versioned cloth sources and explicit project-pipeline apply for one linked SK."""
 import hashlib
 import json
 import os
@@ -7,7 +7,7 @@ import re
 import shutil
 import tempfile
 
-from assethive_sk_inventory import read_mesh
+from assethive_sk_inventory import read_mesh, read_sim_only
 
 
 def file_hash(path, algorithm='sha256'):
@@ -48,7 +48,74 @@ def stage(saved, package, files):
     return target, reused
 
 
-def run(job, api):
+def apply_sources(obj, report, dest, sources, points, api, previous=None, save_model=None):
+    package = obj.get_path_name().split('.')[0]
+    parent = package.rsplit('/', 1)[0]
+    base = (parent.rsplit('/', 1)[0] if parent.lower().endswith('/skeletalmesh') else parent) + '/ClothSim'
+    rows = []
+    for item in sources:
+        source = dest / item['name']
+        name = source.stem
+        info = read_sim_only(str(source))
+        matches = [b['ca'].split('.')[0] for b in report['bindings']
+                   if (b.get('ca') or '').split('/')[-1].split('.')[0].lower() == name.lower()]
+        if len(matches) > 1:
+            raise RuntimeError('多个同名 CA，已保留原关联 · ' + name)
+        target = matches[0] if matches else base + '/' + name
+        body, _, part = name[3:].rpartition('_')
+        phys = base + '/Collision/PHYS_' + body + '_Cloth_' + part
+        if body and api.EAL.does_asset_exist(phys):
+            phys += '.' + phys.split('/')[-1]
+        else:
+            phys = ''
+        rows.append(dict(package=target, source=str(source), md5=info['md5'], phys=phys,
+                         active=[key for key, value in info['sets'].items() if value['active']]))
+    request = dict(files=rows, pointFile=str(dest / points['name']) if points else '',
+                   partOfMeshImport=save_model is not None)
+    library = api.unreal.AssetHiveModelCatalogLibrary
+    result = json.loads(library.process_character_cloth(obj, json.dumps(request)))
+    if result.get('error'):
+        raise RuntimeError(result['error'])
+    after = read_mesh(obj, library)
+    # Check all pre-existing bindings, including other CAs and higher LODs.
+    def assignments(mesh):
+        return {(level['index'], section['index']): (section['guid'], section.get('clothLod'))
+                for level in mesh['levels'] for section in level['sections'] if section.get('guid')}
+    before = previous or report
+    if not assignments(before).items() <= assignments(after).items():
+        raise RuntimeError('原有分区绑定发生变化，未保存')
+    def links(mesh):
+        return {(b['guid'], b.get('ca'), b.get('phys')) for b in mesh['bindings']}
+    if not links(before) <= links(after):
+        raise RuntimeError('原有 CA 或碰撞关联发生变化，未保存')
+    save = []
+    for row in rows:
+        target = row['package']
+        state = result['states'].get(target)
+        bindings = [b for b in after['bindings'] if (b.get('ca') or '').split('.')[0] == target]
+        if state not in ('created', 'updated', 'bound', 'same') or len(bindings) != 1:
+            raise RuntimeError('没有得到唯一的 CA 绑定 · ' + target)
+        binding = bindings[0]
+        sections = [s for s in after['levels'][0]['sections'] if s.get('guid') == binding['guid']]
+        if (not binding.get('sim0') or not sections or binding.get('sourceMd5', '').lower() != row['md5']
+                or any(not s['vertices'] or s['vertices'] != s['mappingCount'] for s in sections)):
+            raise RuntimeError('CA 源版本、模拟数据或分区映射不完整 · ' + target)
+        if state in ('created', 'updated'):
+            save.append(api.EAL.load_asset(target))
+    if result['changed'] and not save_model:
+        save.append(obj)
+    for asset in save:
+        if not asset or not api.EAL.save_loaded_asset(asset, only_if_is_dirty=False):
+            raise RuntimeError('布料未完整保存，请检查 P4 写入状态 · ' + str(asset))
+    if save_model:
+        save_model(obj)
+    dirty = {p.get_name() for p in api.unreal.EditorLoadingAndSavingUtils.get_dirty_content_packages()}
+    if dirty.intersection([package] + [row['package'] for row in rows]):
+        raise RuntimeError('SK 或 CA 仍有未保存的编辑，请保存后重试')
+    return after, result
+
+
+def run(job, api, model=None, previous_report=None, save_model=None):
     suits = job.get('suits', [])
     if len(suits) != 1 or len(suits[0].get('entries', [])) != 1:
         raise RuntimeError('请选择一个 SK 发送布料源')
@@ -57,13 +124,13 @@ def run(job, api):
     path = entry.get('path') or ''
     if not re.fullmatch(r'/Game/(?:[^/.:\\]+/)*[^/.:\\]+(?:\.[^/.:\\]+)?', path):
         raise RuntimeError('缺少已关联的 UE SK')
-    obj = api.EAL.load_asset(path)
+    obj = model if model is not None else api.EAL.load_asset(path)
     if not isinstance(obj, api.unreal.SkeletalMesh):
         raise RuntimeError('请先发送或关联骨骼模型')
     actual = obj.get_path_name()
     package = actual.split('.')[0]
     previous = str(api.EAL.get_metadata_tag(obj, api.KEY) or '')
-    if (path.lower() not in (package.lower(), actual.lower()) or (previous and previous != key)
+    if (path.lower() not in (package.lower(), actual.lower()) or (model is None and previous and previous != key)
             or not key.startswith(asset_id + ':') or (not previous and obj.get_name().lower() != entry['sk'].lower())):
         raise RuntimeError('UE 目标已变化，请刷新 SK 关联')
     sources = entry['sources']
@@ -80,7 +147,16 @@ def run(job, api):
         seen.add(source.stem.lower())
     report = read_mesh(obj, api.unreal.AssetHiveModelCatalogLibrary)
     saved = Path(api.unreal.Paths.convert_relative_path_to_full(api.unreal.Paths.project_saved_dir()))
-    dest, reused = stage(saved, package, sources)
+    points = entry.get('pointSource') if job.get('autoBind') else None
+    if points:
+        source = Path(points['source'])
+        if (not source.is_absolute() or points['name'] != source.name or source.name.lower() != entry['sk'].lower() + '.fbx'
+                or not re.fullmatch(r'[a-f0-9]{64}', points['sha256'])):
+            raise RuntimeError('需要对应 SK 的配套标记 FBX')
+    dest, reused = stage(saved, package, sources + ([points] if points else []))
+    applied = {}
+    if job.get('autoBind'):
+        report, applied = apply_sources(obj, report, dest, sources, points, api, previous_report, save_model)
     files = []
     for item in sources:
         name = item['name']
@@ -91,10 +167,13 @@ def run(job, api):
             binding = matches[0]
             md5 = binding.get('sourceMd5')
             state = 'linked' if not md5 else ('same' if md5.lower() == file_hash(dest / name, 'md5') else 'different')
-            row.update(ca=binding['ca'], phys=binding.get('phys'), state=state,
+            row.update(ca=binding['ca'], phys=binding.get('phys'),
+                       state=applied.get('states', {}).get(binding['ca'].split('.')[0], state),
                        sections=[s['index'] for s in report['levels'][0]['sections'] if s.get('guid') == binding['guid']])
         files.append(row)
     result = dict(assetId=asset_id, key=key, path=actual, revision=entry['revision'], files=files, directory=dest.name)
+    if applied:
+        result.update(applied=True, recovered=applied['recovered'], pointSource=points['name'] if points else '')
     # Publish only a complete manifest, leaving previous immutable snapshots readable.
     snapshot = json.dumps(result, ensure_ascii=False, indent=2).encode('utf8')
     manifest = dest.parent / 'current.json'

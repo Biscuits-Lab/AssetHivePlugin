@@ -2,6 +2,7 @@ import hashlib
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -40,6 +41,48 @@ class ClothSources(unittest.TestCase):
 
     def send(self):
         return cloth.run(self.job, self.api)['entries'][0]
+
+    def auto(self, *, state='same', save=True, count=10, guid='cape'):
+        self.job['autoBind'] = True
+        self.report['levels'][0].update(index=0, sections=[dict(index=1, guid='cape', vertices=10, mappingCount=10)])
+        self.report['bindings'][0]['sim0'] = True
+        self.saved = []
+        def process(model, request):
+            file = json.loads(request)['files'][0]
+            self.assertEqual(file['package'], '/Game/CA_Cape')
+            self.assertEqual(file['active'], ['Ribbon'])
+            self.report['levels'][0]['sections'][0].update(mappingCount=count, guid=guid)
+            self.report['bindings'][0]['guid'] = guid
+            return json.dumps(dict(states={file['package']: state}, changed=state != 'same', recovered=False))
+        self.api.unreal.AssetHiveModelCatalogLibrary.process_character_cloth = process
+        self.api.unreal.EditorLoadingAndSavingUtils = SimpleNamespace(get_dirty_content_packages=lambda: [])
+        self.api.EAL.save_loaded_asset = lambda obj, **kwargs: self.saved.append(obj) is None and save
+        sim = dict(sets=dict(Ribbon=dict(active=True), Armor=dict(active=False)), md5=self.report['bindings'][0]['sourceMd5'])
+        with patch.object(cloth, 'read_sim_only', return_value=sim):
+            return self.send()
+
+    def test_same_does_not_save_and_update_saves_ca_then_sk(self):
+        result = self.auto()
+        self.assertTrue(result['applied'])
+        self.assertEqual(result['files'][0]['sections'], [1])
+        self.assertEqual(self.saved, [])
+        self.assertEqual(self.auto(state='updated')['files'][0]['state'], 'updated')
+        self.assertEqual(len(self.saved), 2)
+
+    def test_bad_mapping_or_replaced_guid_cannot_publish(self):
+        with self.assertRaisesRegex(RuntimeError, '映射不完整'):
+            self.auto(count=9)
+        with self.assertRaisesRegex(RuntimeError, '绑定发生变化'):
+            self.auto(guid='other')
+        self.assertFalse(list(self.base.rglob('current.json')))
+
+    def test_save_failure_and_mismatched_companion_do_not_publish(self):
+        with self.assertRaisesRegex(RuntimeError, '未完整保存'):
+            self.auto(state='updated', save=False)
+        self.entry['pointSource'] = self.src
+        with self.assertRaisesRegex(RuntimeError, '配套标记'):
+            self.send()
+        self.assertFalse(list(self.base.rglob('current.json')))
 
     def test_keep_unbound_and_refresh_without_reimport(self):
         first = self.send()

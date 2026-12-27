@@ -29,6 +29,11 @@
   "IsExperimentalVersion": false,
   "Plugins": [
     {
+      "Name": "ChaosClothAsset",
+      "Enabled": true,
+      "TargetAllowList": ["Editor"]
+    },
+    {
       "Name": "HairStrands",
       "Enabled": true
     },

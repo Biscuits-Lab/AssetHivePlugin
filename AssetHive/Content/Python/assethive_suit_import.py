@@ -1997,7 +1997,8 @@ def inspect(job):
         try:
             model = load(row.get('path') or entry['targetPath'])
             if model:
-                assethive_sk_inventory.protect_reimport(model, entry, row, receipt(model, records.get(entry['key'])), association_api)
+                assethive_sk_inventory.protect_reimport(model, entry, row, receipt(model, records.get(entry['key'])),
+                                                       association_api, job.get('clothDeliveries', {}).get(entry['key']))
         except Exception as error:
             row.update(status='blocked', message=str(error))
     current_keys = {entry['key'] for _, entry in resources}
@@ -2636,6 +2637,9 @@ def apply_job(job):
                 import assethive_shared_references
                 from types import SimpleNamespace
                 shared_api = SimpleNamespace(**globals())
+                delivery = job.get('clothDeliveries', {}).get(key) if entry['kind'] == 'skeletalMesh' else None
+                if delivery and delivery.get('sk', '').casefold() != entry['name'].casefold():
+                    raise RuntimeError('布料与当前 SK 不符，请重新检查')
                 shared_updates = row.get('sharedReferenceUpdates', []) if decision != 'keepUE' else []
                 if decision == 'keepUE' and row.get('sharedReferenceUpdates'):
                     row['sharedReferenceUpdates'] = []
@@ -2743,7 +2747,7 @@ def apply_job(job):
                         lod_only = bool(obj and same_mesh_source(prior, entry) and not entry.get('skeletonParentChanges') and not row.get('repairImportSettings'))
                         if obj and entry['kind'] == 'skeletalMesh' and not lod_only:
                             import assethive_sk_inventory
-                            assethive_sk_inventory.protect_reimport(obj, entry, row, prior, shared_api)
+                            assethive_sk_inventory.protect_reimport(obj, entry, row, prior, shared_api, delivery)
                         reset = bool(obj and entry['kind'] in ('staticMesh', 'skeletalMesh') and lod_reset_pending(obj, entry))
                         if reset:
                             reset_model_lods(obj, entry)
@@ -2833,7 +2837,18 @@ def apply_job(job):
                         saved['textures'] = {**{slot: dep for slot, dep in old.items() if dep in removal_keys},
                                              **saved.get('textures', {})}
                     saved['materialBindingVersion'] = 1
-                if row['action'] != 'unchanged':
+                if delivery:
+                    # Validate CA links and section mappings before committing the
+                    # imported SK. Keep local source paths out of its receipt.
+                    import assethive_cloth_sources
+                    cloth_entry = dict(delivery, key=key, path=obj.get_path_name())
+                    cloth_job = dict(autoBind=True, suits=[dict(assetId=row['assetId'], entries=[cloth_entry])])
+                    save_model = (lambda mesh: save(mesh, saved)) if row['action'] != 'unchanged' else None
+                    row['cloth'] = assethive_cloth_sources.run(cloth_job, shared_api, model=obj,
+                        previous_report=row.get('skInventory'), save_model=save_model)['entries'][0]
+                    row['cloth'].pop('directory', None)
+                    row.pop('skInventory', None)
+                elif row['action'] != 'unchanged':
                     stage = time.perf_counter()
                     if row.get('preserveExistingMaterial') and (row.get('preservedMaterialOwner') or records.get(key, {}).get('preservedMaterialOwner')):
                         # A verified slot alias may reuse a shared artist material.
@@ -2896,6 +2911,12 @@ def apply_job(job):
                             warning = (prefix + '请补充美术 LOD1 后自动生成 LOD2–5。' if entry.get('config', {}).get('lodPolicy') == 'lod1-reduction-v2'
                                        else prefix + '、'.join('LOD' + str(index) for index in missing) + ' 未生成，请在 UE 配置对应减面设置后重试发送。已提供的美术 LOD 保持不变。')
                             row['message'] = (row.get('message', '') + ' ' + warning).strip()
+                if row.get('cloth'):
+                    files = row['cloth']['files']
+                    summary = '已核对 ' + str(len(files)) + ' 个 CA 的分区绑定'
+                    if any(not f.get('phys') for f in files):
+                        summary += '，部分 CA 未关联 PHYS'
+                    row['message'] = (row.get('message', '') + ' ' + summary).strip()
                 next_record = {**saved, 'path': row['path'], 'assetId': row['assetId']}
                 if row.get('preserveExistingMaterial') and (row.get('preservedMaterialOwner') or records.get(key, {}).get('preservedMaterialOwner')):
                     next_record.update(preservedMaterialOwner=row.get('preservedMaterialOwner') or records[key]['preservedMaterialOwner'], linkOnly=True, pathOnly=True)
@@ -2940,6 +2961,8 @@ def suit_status(job):
         if library and hasattr(library, 'inspect_character_sk'):
             capabilities.append('characterSkInventoryV1')
             capabilities.append('characterClothSourcesV1')
+            if hasattr(library, 'process_character_cloth'):
+                capabilities.append('characterClothApplyV1')
         if library and all(hasattr(library, name) for name in ('parse_link_mesh_source', 'release_link_mesh_source', 'reimport_linked_model', 'get_link_skeleton_bones', 'verify_groom_source', 'copy_groom_import_options')):
             capabilities.append('characterLinkOnlyV2')
         capabilities.append('characterPerModelStagesV1')

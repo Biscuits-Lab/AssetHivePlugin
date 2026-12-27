@@ -47,6 +47,8 @@ public class AssetHive : ModuleRules
             "GeometryCore",
             "AnimationCore",
             "ClothingSystemRuntimeCommon",
+            "ChaosClothAssetEngine", "DataflowCore", "DataflowEngine", "ClothingSystemRuntimeInterface",
+            "InterchangeEngine", "InterchangeCore",
             "MeshReductionInterface",
             "MeshUtilitiesCommon",
             "PhysicsUtilities",
@@ -58,5 +60,6 @@ public class AssetHive : ModuleRules
             "Sockets",
             "Networking"
         });
+        AddEngineThirdPartyPrivateStaticDependencies(Target, "FBX");
     }
 }

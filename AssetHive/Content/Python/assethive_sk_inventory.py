@@ -91,7 +91,7 @@ def inspect_targets(job, api):
     return {'entries': rows}
 
 
-def protect_reimport(obj, entry, row, prior, api):
+def protect_reimport(obj, entry, row, prior, api, delivery=None):
     """Match the apply branch. A material-only update does not reimport the SK."""
     if not obj or row['action'] in ('unchanged', 'retained', 'repair', 'renamed', 'relinked'):
         return
@@ -108,6 +108,15 @@ def protect_reimport(obj, entry, row, prior, api):
     bound = [s for s in sections if s.get('guid')]
     if report['bindings'] or bound or any(s.get('totalMappings') for s in sections):
         row['skInventory'] = report
+        # Only relax the old guard for a complete managed delivery. A legacy FBX
+        # reimport can lose every section while keeping the original wrappers.
+        if (delivery and delivery.get('pointSource') and hasattr(library, 'process_character_cloth')
+                and delivery.get('sk', '').casefold() == entry.get('name', '').casefold() and report['bindings']):
+            names = {os.path.splitext(f['name'])[0].casefold() for f in delivery['sources']}
+            linked = [(b.get('ca') or '').split('/')[-1].split('.')[0].casefold() for b in report['bindings']]
+            if (len(set(linked)) == len(linked) and set(linked) <= names
+                    and {s['guid'] for s in bound} <= {b['guid'] for b in report['bindings']}):
+                return
         if not bound:
-            raise RuntimeError('SK 保留布料引用或映射，但没有已绑分区。请绑定或 TA 核对配套 FBX 和 USD，已阻止重导。')
-        raise RuntimeError('SK 已有布料绑定，重导可能清除分区映射。请先核对配套 FBX 和 USD，已保护现有绑定。')
+            raise RuntimeError('SK 有布料引用但未绑定分区，已阻止重导。请在布料页补齐同名标记 FBX 和配套 USD。')
+        raise RuntimeError('已保护现有布料绑定。重导模型前请在布料页补齐同名标记 FBX 和配套 USD。')

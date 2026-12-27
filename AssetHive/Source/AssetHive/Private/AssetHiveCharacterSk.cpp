@@ -10,7 +10,7 @@
 
 namespace AssetHiveSk
 {
-// Optional Chaos plugin types are not a hard dependency of AssetHive.
+// Inventory also accepts legacy clothing objects that do not wrap a Chaos CA.
 static UObject* Reference(const UObject* Object, const FName Name)
 {
     const auto* Property = Object ? FindFProperty<FObjectPropertyBase>(Object->GetClass(), Name) : nullptr;
