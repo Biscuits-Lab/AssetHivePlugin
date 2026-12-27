@@ -10,6 +10,10 @@
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonSerializer.h"
 #include "Rendering/SkeletalMeshRenderData.h"
+#include "Rendering/SkeletalMeshModel.h"
+#include "Rendering/SkeletalMeshLODModel.h"
+#include "ClothingAsset.h"
+#include "ClothingAssetBase.h"
 #include "AssetHiveLodQuality.h"
 #include "AssetHiveStaticLodReduction.h"
 #include "AssetHiveLodSections.h"
@@ -342,6 +346,81 @@ FString UAssetHiveModelCatalogLibrary::CompleteCharacterLods(UObject* Model, con
             if (!bRetry) break;
             Model->PostEditChange();
             FAssetCompilingManager::Get().FinishCompilationForObjects({Model});
+        }
+        // 同步模式 B（ChaosCloth SimOnly）布料：仅自动绑定 LOD1，确保 LOD2~5 不残留布料绑定。
+        if (Sk && bHasLod1 && MissingManual.IsEmpty() && Sk->GetImportedModel())
+        {
+            auto& LodModels = Sk->GetImportedModel()->LODModels;
+            if (LodModels.IsValidIndex(0) && LodModels.IsValidIndex(1))
+            {
+                bool bHasModeB = false;
+                for (const auto& Base : LodModels[0].Sections)
+                {
+                    if (!Base.ClothingData.AssetGuid.IsValid()) continue;
+                    UClothingAssetBase* Asset = Sk->GetClothingAsset(Base.ClothingData.AssetGuid);
+                    if (Asset && !Cast<UClothingAssetCommon>(Asset))
+                    {
+                        bHasModeB = true;
+                        break;
+                    }
+                }
+                if (bHasModeB)
+                {
+                    FScopedSkeletalMeshPostEditChange ClothEdit(Sk);
+                    Sk->SetClothLODBiasMode(EClothLODBiasMode::MappingsToSameLOD);
+                    for (int32 Higher = 2; Higher < LodModels.Num(); ++Higher)
+                    {
+                        for (UClothingAssetBase* Asset : Sk->GetMeshClothingAssets())
+                        {
+                            if (Asset && !Cast<UClothingAssetCommon>(Asset))
+                            {
+                                Asset->UnbindFromSkeletalMesh(Sk, Higher, INDEX_NONE);
+                            }
+                        }
+                    }
+                    const auto BaseSections = LodModels[0].Sections;
+                    for (const auto& Base : BaseSections)
+                    {
+                        if (!Base.ClothingData.AssetGuid.IsValid() || Base.ClothingData.AssetLodIndex != 0) continue;
+                        UClothingAssetBase* Asset = Sk->GetClothingAsset(Base.ClothingData.AssetGuid);
+                        if (!Asset || Cast<UClothingAssetCommon>(Asset)) continue;
+                        TArray<FVector3f> SimPos;
+                        TArray<uint32> SimIdx;
+                        TArray<float> SimMaxDist;
+                        Asset->GetSimulationMesh(1, SimPos, SimIdx, SimMaxDist);
+                        if (SimPos.IsEmpty() || SimIdx.Num() < 3) continue;
+                        auto& Lod1Sections = LodModels[1].Sections;
+                        int32 MatchIdx = INDEX_NONE;
+                        int32 MatchCount = 0;
+                        for (int32 SecIdx = 0; SecIdx < Lod1Sections.Num(); ++SecIdx)
+                        {
+                            if (Lod1Sections[SecIdx].MaterialIndex == Base.MaterialIndex)
+                            {
+                                MatchIdx = SecIdx;
+                                ++MatchCount;
+                            }
+                        }
+                        if (MatchCount != 1 || MatchIdx == INDEX_NONE) continue;
+                        const bool bAlreadySame = (Lod1Sections[MatchIdx].ClothingData.AssetGuid == Asset->GetAssetGuid());
+                        if (bAlreadySame && !bSourceChanged) continue;
+                        if (bAlreadySame)
+                        {
+                            Asset->UnbindFromSkeletalMesh(Sk, 1, MatchIdx);
+                        }
+                        else if (Lod1Sections[MatchIdx].ClothingData.AssetGuid.IsValid())
+                        {
+                            continue;
+                        }
+                        if (Asset->BindToSkeletalMesh(Sk, 1, MatchIdx, 1))
+                        {
+                            auto& Sec = Lod1Sections[MatchIdx];
+                            auto& User = LodModels[1].UserSectionsData.FindOrAdd(Sec.OriginalDataSectionIndex);
+                            User.ClothingData = Sec.ClothingData;
+                            User.CorrespondClothAssetIndex = Sec.CorrespondClothAssetIndex;
+                        }
+                    }
+                }
+            }
         }
         Model->MarkPackageDirty();
     }

@@ -2,7 +2,13 @@
 
 Download the plugin from [Releases](https://github.com/Biscuits-Lab/AssetHivePlugin/releases).
 
-The current source version is **1.2.31**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
+The current source version is **1.2.33**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
+
+## 1.2.33
+
+- Import cloth sources per skeletal mesh and open their folder from the Content Browser.
+- Create missing cloth and collision assets on first send. Preserve section bindings and edited collision settings on updates.
+- Keep the project's Mode B cloth LOD policy and support artist-authored skeletal LODs.
 
 ## 1.2.31
 

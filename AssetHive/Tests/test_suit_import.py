@@ -707,6 +707,14 @@ class SuitImportTests(unittest.TestCase):
             state.is_current = True
             self.assertEqual(module.skeleton_submission_warnings(entry, {}), [])
 
+    def test_project_sk_lod_policy_keeps_mode_b_sources(self):
+        entry = {'kind': 'skeletalMesh', 'config': {'lodPolicy': 'lod1-reduction-v2',
+                 'skinLodSource': {'sourceHash': 'existing'}}}
+        module.normalize_character_lod_policy({'suits': [{'entries': [entry]}]})
+        self.assertEqual(entry['config']['lodPolicy'], 'lod1-reduction-v2')
+        self.assertEqual(entry['config']['skinLodSource'], {'sourceHash': 'existing'})
+
+    @patch.object(module, 'CHARACTER_SK_LODS_ENABLED', False)
     def test_paused_skeletal_lods_ignore_old_clients_without_touching_mesh(self):
         entry = {'kind': 'skeletalMesh', 'config': {'lodPolicy': 'lod1-reduction-v2',
                  'lodSources': [{'index': 1, 'sourcePath': 'missing.fbx'}], 'skinLodSource': {'sourceHash': 'old'},

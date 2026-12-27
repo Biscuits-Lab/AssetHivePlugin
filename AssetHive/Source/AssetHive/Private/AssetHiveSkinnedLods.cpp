@@ -17,23 +17,63 @@
 #include "Materials/MaterialInterface.h"
 #include "Misc/SecureHash.h"
 #include "ClothingAsset.h"
+#include "ClothingAssetBase.h"
 
 namespace {
+bool HasSimMeshForLod(const UClothingAssetBase* Asset, int32 LodIndex) {
+	if (!Asset) return false;
+	TArray<FVector3f> Positions;
+	TArray<uint32> Indices;
+	TArray<float> MaxDistances;
+	Asset->GetSimulationMesh(LodIndex, Positions, Indices, MaxDistances);
+	return Positions.Num() > 0 && Indices.Num() >= 3;
+}
+
+bool EvaluateModeBSectionBindingPolicy(int32 Level, int32 BaseAssetLodIndex, bool bHasSimLod1,
+	bool bHasValidLod1Binding, bool bHasAnyHigherBinding) {
+	if (Level == 1 && BaseAssetLodIndex == 0 && bHasSimLod1) {
+		return bHasValidLod1Binding;
+	}
+	return !bHasAnyHigherBinding;
+}
+
 bool HasBaseClothBindings(const USkeletalMesh* Model, int32 Level) {
-    const auto* Imported = Model->GetImportedModel();
-    if (!Imported || !Imported->LODModels.IsValidIndex(Level)) return false;
-    for (const auto& Base : Imported->LODModels[0].Sections) {
-        if (!Base.ClothingData.AssetGuid.IsValid()) continue;
-        bool Found = false;
-        for (const auto& Section : Imported->LODModels[Level].Sections) {
-            if (Section.MaterialIndex == Base.MaterialIndex
-                && Section.ClothingData.AssetGuid == Base.ClothingData.AssetGuid
-                && Section.NumVertices > 0 && Section.ClothMappingDataLODs.Num()
-                && Section.ClothMappingDataLODs[0].Num() >= Section.NumVertices) Found = true;
-        }
-        if (!Found) return false;
-    }
-    return true;
+	const auto* Imported = Model->GetImportedModel();
+	if (!Imported || !Imported->LODModels.IsValidIndex(Level)) return false;
+	for (const auto& Base : Imported->LODModels[0].Sections) {
+		if (!Base.ClothingData.AssetGuid.IsValid()) continue;
+		const UClothingAssetBase* Asset = const_cast<USkeletalMesh*>(Model)->GetClothingAsset(Base.ClothingData.AssetGuid);
+		if (!Asset) return false;
+		if (Cast<UClothingAssetCommon>(Asset)) {
+			bool Found = false;
+			for (const auto& Section : Imported->LODModels[Level].Sections) {
+				if (Section.MaterialIndex == Base.MaterialIndex
+					&& Section.ClothingData.AssetGuid == Base.ClothingData.AssetGuid
+					&& Section.NumVertices > 0 && Section.ClothMappingDataLODs.Num()
+					&& Section.ClothMappingDataLODs[0].Num() >= Section.NumVertices) Found = true;
+			}
+			if (!Found) return false;
+			continue;
+		}
+		// 模式 B（ChaosCloth SimOnly）：仅在 LOD1 且模拟网格含 LOD1 时要求同级绑定；LOD2~5 不得残留布料绑定。
+		const bool bHasSimLod1 = HasSimMeshForLod(Asset, 1);
+		bool bHasValidLod1Binding = false;
+		bool bHasAnyMatchingBinding = false;
+		for (const auto& Section : Imported->LODModels[Level].Sections) {
+			if (Section.MaterialIndex == Base.MaterialIndex
+				&& Section.ClothingData.AssetGuid == Base.ClothingData.AssetGuid) {
+				bHasAnyMatchingBinding = true;
+				if (Level == 1 && Section.ClothingData.AssetLodIndex == 1
+					&& Section.NumVertices > 0 && Section.ClothMappingDataLODs.Num()
+					&& Section.ClothMappingDataLODs[0].Num() >= Section.NumVertices) {
+					bHasValidLod1Binding = true;
+				}
+			}
+		}
+		if (!EvaluateModeBSectionBindingPolicy(Level, Base.ClothingData.AssetLodIndex, bHasSimLod1,
+			bHasValidLod1Binding, bHasAnyMatchingBinding)) return false;
+	}
+	return true;
 }
 FString SkinKey(int32 Level) { return FString::Printf(TEXT("AssetHive.SkinLOD.%d"), Level); }
 FString MeshHash(const FMeshDescription* Mesh) {
@@ -235,8 +275,14 @@ FString UAssetHiveModelCatalogLibrary::CompleteSkinnedLodsFromStatic(USkeletalMe
             // Reuse the internal cloth LOD instead of growing orphan copies.
             TMap<FGuid, TMap<int32, int32>> PreviousClothLods;
             for (UClothingAssetBase* Asset : Target->GetMeshClothingAssets()) {
+                if (!Asset) continue;
                 auto* Cloth = Cast<UClothingAssetCommon>(Asset);
-                if (!Cloth) continue;
+                if (!Cloth) {
+                    for (int32 Level : Pending) {
+                        Asset->UnbindFromSkeletalMesh(Target, Level, INDEX_NONE);
+                    }
+                    continue;
+                }
                 for (int32 Level : Pending) {
                     if (!Cloth->LodMap.IsValidIndex(Level) || Cloth->LodMap[Level] == INDEX_NONE) continue;
                     PreviousClothLods.FindOrAdd(Cloth->GetAssetGuid()).Add(Level, Cloth->LodMap[Level]);
@@ -271,9 +317,32 @@ FString UAssetHiveModelCatalogLibrary::CompleteSkinnedLodsFromStatic(USkeletalMe
             const auto BaseSections = Target->GetImportedModel()->LODModels[0].Sections;
             for (const auto& Base : BaseSections) {
                 if (!Base.ClothingData.AssetGuid.IsValid()) continue;
-                auto* Cloth = Cast<UClothingAssetCommon>(Target->GetClothingAsset(Base.ClothingData.AssetGuid));
-                if (!Cloth || !Cloth->LodData.IsValidIndex(Base.ClothingData.AssetLodIndex)
-                    || Cloth->GetOuter() != Target) return false;
+                UClothingAssetBase* BaseAsset = Target->GetClothingAsset(Base.ClothingData.AssetGuid);
+                if (!BaseAsset || BaseAsset->GetOuter() != Target) return false;
+                auto* Cloth = Cast<UClothingAssetCommon>(BaseAsset);
+                if (!Cloth) {
+                    // 模式 B（ChaosCloth SimOnly）：仅自动绑定 LOD1，LOD2~5 保持纯骨骼蒙皮。
+                    Target->SetClothLODBiasMode(EClothLODBiasMode::MappingsToSameLOD);
+                    if (Pending.Contains(1) && Base.ClothingData.AssetLodIndex == 0 && HasSimMeshForLod(BaseAsset, 1)) {
+                        auto& Sections = Target->GetImportedModel()->LODModels[1].Sections;
+                        int32 SectionIndex = INDEX_NONE;
+                        for (int32 Index = 0; Index < Sections.Num(); ++Index) {
+                            if (Sections[Index].MaterialIndex != Base.MaterialIndex) continue;
+                            if (SectionIndex != INDEX_NONE) return false;
+                            SectionIndex = Index;
+                        }
+                        if (SectionIndex == INDEX_NONE) return false;
+                        if (!Sections[SectionIndex].ClothingData.AssetGuid.IsValid()) {
+                            if (!BaseAsset->BindToSkeletalMesh(Target, 1, SectionIndex, 1)) return false;
+                            auto& Section = Sections[SectionIndex];
+                            auto& User = Target->GetImportedModel()->LODModels[1].UserSectionsData.FindOrAdd(Section.OriginalDataSectionIndex);
+                            User.ClothingData = Section.ClothingData;
+                            User.CorrespondClothAssetIndex = Section.CorrespondClothAssetIndex;
+                        }
+                    }
+                    continue;
+                }
+                if (!Cloth->LodData.IsValidIndex(Base.ClothingData.AssetLodIndex)) return false;
                 const auto Physical = Cloth->LodData[Base.ClothingData.AssetLodIndex];
                 for (int32 Level : Pending) {
                     auto& Sections = Target->GetImportedModel()->LODModels[Level].Sections;
@@ -433,3 +502,29 @@ FString UAssetHiveModelCatalogLibrary::CompleteSkinnedLodsFromStatic(USkeletalMe
     for (const TCHAR* Field : {TEXT("existing"), TEXT("missingManual"), TEXT("missing")}) Result->SetArrayField(Field, {});
     return Json(Result);
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetHiveChaosClothModeBPolicyTest, "AssetHive.LOD.ChaosClothModeBBindingPolicy",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FAssetHiveChaosClothModeBPolicyTest::RunTest(const FString& Parameters)
+{
+	TestTrue(TEXT("LOD1 with SimLOD1 and valid same-LOD binding passes"),
+		EvaluateModeBSectionBindingPolicy(1, 0, true, true, true));
+	TestFalse(TEXT("LOD1 with SimLOD1 but missing binding fails"),
+		EvaluateModeBSectionBindingPolicy(1, 0, true, false, false));
+	TestTrue(TEXT("LOD1 without SimLOD1 passes when unbound"),
+		EvaluateModeBSectionBindingPolicy(1, 0, false, false, false));
+	TestFalse(TEXT("LOD1 without SimLOD1 rejects stale binding"),
+		EvaluateModeBSectionBindingPolicy(1, 0, false, false, true));
+	TestTrue(TEXT("LOD2-5 skin-only passes when unbound"),
+		EvaluateModeBSectionBindingPolicy(2, 0, true, false, false));
+	TestFalse(TEXT("LOD2-5 rejects stale Mode B cloth binding"),
+		EvaluateModeBSectionBindingPolicy(2, 0, true, false, true));
+	TestTrue(TEXT("LOD5 skin-only passes when unbound"),
+		EvaluateModeBSectionBindingPolicy(5, 0, true, false, false));
+	return true;
+}
+#endif

@@ -1480,8 +1480,8 @@ def normalize_monster_weapon_names(job):
                     entry[field] = {slot: remapped.get(path, path) for slot, path in entry[field].items()}
 
 
-# Kept behind a gate until the TA cloth LOD design is ready.
-CHARACTER_SK_LODS_ENABLED = False
+# Mode B ChaosCloth LOD1 auto-inheritance and LOD2-5 skin-only pipeline are enabled.
+CHARACTER_SK_LODS_ENABLED = True
 
 
 def artist_skeletal_lods(entry):
