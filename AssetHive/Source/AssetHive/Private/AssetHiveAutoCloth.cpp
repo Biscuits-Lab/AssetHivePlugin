@@ -1,5 +1,6 @@
 #include "AssetHiveModelCatalogLibrary.h"
 #include "AssetCompilingManager.h"
+#include "AssetRegistry/AssetRegistryModule.h"
 #include "ChaosClothAsset/ClothAsset.h"
 #include "ChaosClothAsset/ClothAssetSKMClothingAsset.h"
 #include "Dataflow/DataflowGraph.h"
@@ -11,9 +12,11 @@
 #include "InterchangeSourceData.h"
 #include "InterchangeTranslatorBase.h"
 #include "PhysicsEngine/PhysicsAsset.h"
+#include "PhysicsAssetUtils.h"
 #include "Rendering/SkeletalMeshModel.h"
 #include "Serialization/JsonSerializer.h"
 #include "SkeletalMeshAttributes.h"
+#include "UObject/MetaData.h"
 #include "UObject/UnrealType.h"
 
 namespace AssetHiveCloth
@@ -24,14 +27,119 @@ static const FName Blocks(TEXT("ClothSourceBlocks"));
 struct FItem
 {
     FString Package, Source, Digest, Physics, State;
+    FString PhysicsState = TEXT("kept");
+    bool bInitializePhysics = true;
     UChaosClothAsset* Asset = nullptr;
     FWrapper* Binding = nullptr;
     TArray<int32> Sections;
 };
 
+// Only seed a new CA or an older, unconfigured SimOnly graph once. A later
+// artist edit (including clearing the collision reference) takes precedence.
+static constexpr const TCHAR* PhysicsKey = TEXT("AssetHive.ClothPhysicsInitialized");
+
+static bool CanFillEmptyPhysics(UChaosClothAsset* Asset)
+{
+    auto* Graph = Asset->GetDataflowInstance().GetDataflowAsset();
+    if (!Graph || !Graph->IsIn(Asset) || !Graph->GetDataflow() ||
+        !Asset->GetOutermost()->GetMetaData().GetValue(Asset, PhysicsKey).IsEmpty())
+        return false;
+
+    // Backfill only the single empty node of a legacy embedded template.
+    bool bFound = false;
+    for (const auto& Node : Graph->GetDataflow()->GetNodes())
+    {
+        if (Node->GetType() != FName(TEXT("FChaosClothAssetSetPhysicsAssetNode"))) continue;
+        const auto* Prop = FindFProperty<FObjectPropertyBase>(Node->TypedScriptStruct(), TEXT("PhysicsAsset"));
+        if (bFound || !Prop || Prop->GetObjectPropertyValue_InContainer(Node.Get())) return false;
+        bFound = true;
+    }
+    return bFound;
+}
+
+static FString ResolvePhysics(FItem& Item, USkeletalMesh* Model, UPhysicsAsset*& Out)
+{
+    const FString& Package = Item.Physics;
+    const FString Name = FPackageName::GetShortName(Package);
+    if (!Package.StartsWith(TEXT("/Game/")) || !FPackageName::IsValidLongPackageName(Package)
+        || !FPackageName::GetLongPackagePath(Package).EndsWith(TEXT("/ClothSim/Collision"))
+        || !Name.StartsWith(TEXT("PHYS_")))
+        return TEXT("无效的布料碰撞路径 · ") + Package;
+
+    const FString Path = Package + TEXT(".") + Name;
+    UObject* Existing = FindObject<UObject>(nullptr, *Path);
+    if (FPackageName::DoesPackageExist(Package))
+    {
+        if (!Existing) Existing = LoadObject<UObject>(nullptr, *Path);
+        Out = Cast<UPhysicsAsset>(Existing);
+        if (!Out || Out->GetPathName() != Path) return TEXT("碰撞路径已被其他资产占用 · ") + Package;
+        Item.PhysicsState = TEXT("linked");
+        return {};
+    }
+    if (Existing) return TEXT("碰撞路径有未保存的资产，请先保存 · ") + Package;
+
+    // Use the editor's native weighted-vertex fitting. This is a separate
+    // collision asset for the CA, never the skeletal mesh's main PhysicsAsset.
+    auto* Created = NewObject<UPhysicsAsset>(CreatePackage(*Package), *Name, RF_Public | RF_Standalone | RF_Transactional);
+    FPhysAssetCreateParams Params;
+    Params.GeomType = EFG_Sphyl;
+    Params.bCreateConstraints = false;
+    FText Reason;
+    if (!FPhysicsAssetUtils::CreateFromSkeletalMesh(Created, Model, Params, Reason, false, false)
+        || Created->SkeletalBodySetups.IsEmpty())
+    {
+        Created->ClearFlags(RF_Public | RF_Standalone);
+        Created->MarkAsGarbage();
+        return TEXT("无法为布料生成碰撞体 · ") + Package + TEXT(" · ") + Reason.ToString();
+    }
+    Created->MarkPackageDirty();
+    FAssetRegistryModule::AssetCreated(Created);
+    Out = Created;
+    Item.PhysicsState = TEXT("created");
+    return {};
+}
+
+static FString InitializeGraph(FItem& Item, USkeletalMesh* Model)
+{
+    auto& Instance = Item.Asset->GetDataflowInstance();
+    auto* Graph = Instance.GetDataflowAsset();
+    const bool bNew = Item.State == TEXT("created");
+    if (!Graph || !Graph->IsIn(Item.Asset) || !Graph->GetDataflow())
+        return TEXT("无法初始化内嵌 SimOnly 模板 · ") + Item.Package;
+    bool bTransfer = false;
+    UPhysicsAsset* Physics = Item.Asset->GetPhysicsAsset();
+    for (auto& Node : Graph->GetDataflow()->GetNodes())
+    {
+        const FString Type = Node->GetType().ToString();
+        const bool bSkin = Type == TEXT("FChaosClothAssetTransferSkinWeightsNode");
+        if (bSkin ? !bNew : Type != TEXT("FChaosClothAssetSetPhysicsAssetNode")) continue;
+        auto* Prop = FindFProperty<FObjectPropertyBase>(Node->TypedScriptStruct(), bSkin ? TEXT("SkeletalMesh") : TEXT("PhysicsAsset"));
+        if (!Prop) continue;
+        if (!bSkin && !Physics)
+        {
+            if (Prop->GetObjectPropertyValue_InContainer(Node.Get())) return TEXT("已有碰撞节点与 CA 引用不一致，保留原配置");
+            FString Error = ResolvePhysics(Item, Model, Physics);
+            if (!Error.IsEmpty()) return Error;
+        }
+        UObject* Value = bSkin ? static_cast<UObject*>(Model) : Physics;
+        if (!Value || !Value->IsA(Prop->PropertyClass)) continue;
+        Prop->SetObjectPropertyValue_InContainer(Node.Get(), Value);
+        Node->Invalidate();
+        bTransfer |= bSkin;
+    }
+    if ((bNew && !bTransfer) || !Physics || !Instance.UpdateOwnerAsset(true))
+        return TEXT("无法初始化 SimOnly 骨骼权重或碰撞节点");
+    FAssetCompilingManager::Get().FinishCompilationForObjects({Item.Asset});
+    if ((bNew && Item.Asset->GetSkeleton() != Model->GetSkeleton()) || Item.Asset->GetPhysicsAsset() != Physics)
+        return TEXT("CA 骨架或碰撞未正确关联");
+    Item.Asset->GetOutermost()->GetMetaData().SetValue(Item.Asset, PhysicsKey, TEXT("1"));
+    Item.Asset->MarkPackageDirty();
+    return {};
+}
+
 // Use the project's actual translator stack, including Zion's postprocessor. Change
 // folder layout on a transient copy only. Reimport uses the CA's stored pipelines.
-static FString Import(FItem& Item, USkeletalMesh* Model)
+static FString Import(FItem& Item)
 {
     auto& Manager = UInterchangeManager::GetInterchangeManager();
     UInterchangeSourceData* Data = UInterchangeManager::CreateSourceData(Item.Source);
@@ -102,28 +210,6 @@ static FString Import(FItem& Item, USkeletalMesh* Model)
     {
         if (Graph != Current || Physics != Item.Asset->GetPhysicsAsset())
             return TEXT("原有 Dataflow 或碰撞关联发生变化，未保存");
-    }
-    else
-    {
-        if (!Current->IsIn(Item.Asset)) return TEXT("不能写入共享 Dataflow 模板");
-        Physics = Item.Physics.IsEmpty() ? nullptr : LoadObject<UPhysicsAsset>(nullptr, *Item.Physics);
-        bool bTransfer = false;
-        for (auto& Node : Current->GetDataflow()->GetNodes())
-        {
-            const FString Type = Node->GetType().ToString();
-            const bool bSkin = Type == TEXT("FChaosClothAssetTransferSkinWeightsNode");
-            if (!bSkin && Type != TEXT("FChaosClothAssetSetPhysicsAssetNode")) continue;
-            auto* Prop = FindFProperty<FObjectPropertyBase>(Node->TypedScriptStruct(), bSkin ? TEXT("SkeletalMesh") : TEXT("PhysicsAsset"));
-            UObject* Value = bSkin ? static_cast<UObject*>(Model) : Physics;
-            if (!Prop || !Value || !Value->IsA(Prop->PropertyClass)) continue;
-            Prop->SetObjectPropertyValue_InContainer(Node.Get(), Value);
-            Node->Invalidate();
-            bTransfer |= bSkin;
-        }
-        if (!bTransfer || !Instance.UpdateOwnerAsset(true)) return TEXT("无法初始化 SimOnly 骨骼权重");
-        FAssetCompilingManager::Get().FinishCompilationForObjects({Item.Asset});
-        if (Item.Asset->GetSkeleton() != Model->GetSkeleton() || (Physics && Item.Asset->GetPhysicsAsset() != Physics))
-            return TEXT("CA 骨架或碰撞未正确关联");
     }
     Item.Asset->MarkPackageDirty();
     Item.State = bExisting ? TEXT("updated") : TEXT("created");
@@ -271,6 +357,12 @@ static FString Apply(USkeletalMesh* Model, const FJsonObject& Request, FJsonObje
             FAssetCompilingManager::Get().FinishCompilationForObjects({Item.Asset});
             if (Item.Asset->GetSkeleton() && Item.Asset->GetSkeleton() != Model->GetSkeleton())
                 return TEXT("同名 CA 已用于其他骨架，保留原资产 · ") + Path;
+            Item.bInitializePhysics = false;
+            if (!Item.Asset->GetPhysicsAsset())
+            {
+                Item.PhysicsState = TEXT("none");
+                Item.bInitializePhysics = CanFillEmptyPhysics(Item.Asset);
+            }
             for (UClothingAssetBase* Wrapper : Model->GetMeshClothingAssets())
             {
                 auto* Cloth = Cast<FWrapper>(Wrapper);
@@ -281,7 +373,7 @@ static FString Apply(USkeletalMesh* Model, const FJsonObject& Request, FJsonObje
             if (Digest(Item.Asset).Equals(Item.Digest, ESearchCase::IgnoreCase)) Item.State = TEXT("same");
             else if (Digest(Item.Asset).IsEmpty()) return TEXT("已有 CA 无有效 USD 导入来源，保留原资产 · ") + Path;
         }
-        bChange |= Item.State.IsEmpty();
+        bChange |= Item.State.IsEmpty() || Item.bInitializePhysics;
         for (const auto& Name : Row->GetArrayField(TEXT("active")))
         {
             const FString Label = Name->AsString();
@@ -312,8 +404,9 @@ static FString Apply(USkeletalMesh* Model, const FJsonObject& Request, FJsonObje
             if (Item.Asset && Item.Asset->GetOutermost()->IsDirty()) return TEXT("请先保存 CA 的编辑 · ") + Item.Package;
         for (auto& Item : Items)
         {
-            if (!Item.State.IsEmpty()) continue;
-            Error = Import(Item, Model);
+            if (Item.State.IsEmpty()) Error = Import(Item);
+            if (!Error.IsEmpty()) return Error;
+            if (Item.bInitializePhysics) Error = InitializeGraph(Item, Model);
             if (!Error.IsEmpty()) return Error;
             if (!Digest(Item.Asset).Equals(Item.Digest, ESearchCase::IgnoreCase))
                 return TEXT("CA 导入来源与发送版本不一致 · ") + Item.Package + TEXT(" · ") + Digest(Item.Asset);
@@ -324,7 +417,13 @@ static FString Apply(USkeletalMesh* Model, const FJsonObject& Request, FJsonObje
         if (!Error.IsEmpty()) return Error;
     }
     auto States = MakeShared<FJsonObject>();
-    for (const auto& Item : Items) States->SetStringField(Item.Package, Item.State);
+    auto PhysicsStates = MakeShared<FJsonObject>();
+    for (const auto& Item : Items)
+    {
+        States->SetStringField(Item.Package, Item.State);
+        PhysicsStates->SetStringField(Item.Package, Item.PhysicsState);
+    }
+    Reply.SetObjectField(TEXT("physicsStates"), PhysicsStates);
     Reply.SetObjectField(TEXT("states"), States);
     Reply.SetBoolField(TEXT("changed"), bChange);
     Reply.SetBoolField(TEXT("recovered"), !Recovered.IsEmpty());

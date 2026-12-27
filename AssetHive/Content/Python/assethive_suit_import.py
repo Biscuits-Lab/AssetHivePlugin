@@ -2914,6 +2914,9 @@ def apply_job(job):
                 if row.get('cloth'):
                     files = row['cloth']['files']
                     summary = '已核对 ' + str(len(files)) + ' 个 CA 的分区绑定'
+                    generated = sum(f.get('physicsState') == 'created' for f in files)
+                    if generated:
+                        summary += '，已创建并关联 ' + str(generated) + ' 个 PHYS'
                     if any(not f.get('phys') for f in files):
                         summary += '，部分 CA 未关联 PHYS'
                     row['message'] = (row.get('message', '') + ' ' + summary).strip()

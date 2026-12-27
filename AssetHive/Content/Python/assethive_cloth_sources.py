@@ -48,6 +48,24 @@ def stage(saved, package, files):
     return target, reused
 
 
+def collision_package(base, name, sk, exists):
+    body, _, part = name[3:].rpartition('_')
+    subject, _, slot = sk[3:].rpartition('_')
+    has_slot = subject and slot.casefold() in ('upbody', 'downbody', 'arm', 'head', 'hair')
+    if not body:
+        body = subject if has_slot else sk.removeprefix('SK_')
+    folder = base + '/Collision/PHYS_'
+    path = folder + body + '_Cloth_' + part
+    # Some deliveries include the SK slot in the CA name only. Always
+    # prefer an existing exact match before using that shorter convention.
+    if has_slot and not exists(path):
+        if body.casefold() == sk[3:].casefold():
+            return folder + subject + '_Cloth_' + part
+        if name[3:].casefold() == sk[3:].casefold() and exists(folder + subject + '_Cloth'):
+            return folder + subject + '_Cloth'
+    return path
+
+
 def apply_sources(obj, report, dest, sources, points, api, previous=None, save_model=None):
     package = obj.get_path_name().split('.')[0]
     parent = package.rsplit('/', 1)[0]
@@ -62,12 +80,7 @@ def apply_sources(obj, report, dest, sources, points, api, previous=None, save_m
         if len(matches) > 1:
             raise RuntimeError('多个同名 CA，已保留原关联 · ' + name)
         target = matches[0] if matches else base + '/' + name
-        body, _, part = name[3:].rpartition('_')
-        phys = base + '/Collision/PHYS_' + body + '_Cloth_' + part
-        if body and api.EAL.does_asset_exist(phys):
-            phys += '.' + phys.split('/')[-1]
-        else:
-            phys = ''
+        phys = collision_package(base, name, obj.get_name(), api.EAL.does_asset_exist)
         rows.append(dict(package=target, source=str(source), md5=info['md5'], phys=phys,
                          active=[key for key, value in info['sets'].items() if value['active']]))
     request = dict(files=rows, pointFile=str(dest / points['name']) if points else '',
@@ -84,10 +97,14 @@ def apply_sources(obj, report, dest, sources, points, api, previous=None, save_m
     before = previous or report
     if not assignments(before).items() <= assignments(after).items():
         raise RuntimeError('原有分区绑定发生变化，未保存')
-    def links(mesh):
-        return {(b['guid'], b.get('ca'), b.get('phys')) for b in mesh['bindings']}
-    if not links(before) <= links(after):
-        raise RuntimeError('原有 CA 或碰撞关联发生变化，未保存')
+    links = {(b['guid'], b.get('ca')): b.get('phys') for b in after['bindings']}
+    physics = result.get('physicsStates', {})
+    for binding in before['bindings']:
+        key = binding['guid'], binding.get('ca')
+        allow_fill = (not binding.get('phys') and physics.get((key[1] or '').split('.')[0]) in ('created', 'linked'))
+        if key not in links or (not allow_fill and links[key] != binding.get('phys')):
+            raise RuntimeError('原有 CA 或碰撞关联发生变化，未保存')
+    new_physics = {}
     save = []
     for row in rows:
         target = row['package']
@@ -100,18 +117,27 @@ def apply_sources(obj, report, dest, sources, points, api, previous=None, save_m
         if (not binding.get('sim0') or not sections or binding.get('sourceMd5', '').lower() != row['md5']
                 or any(not s['vertices'] or s['vertices'] != s['mappingCount'] for s in sections)):
             raise RuntimeError('CA 源版本、模拟数据或分区映射不完整 · ' + target)
-        if state in ('created', 'updated'):
+        collision = physics.get(target)
+        if state == 'created' and not binding.get('phys'):
+            raise RuntimeError('新 CA 未关联 PHYS，请检查项目布料模板和插件版本 · ' + target)
+        if collision in ('created', 'linked'):
+            if (binding.get('phys') or '').split('.')[0] != row['phys']:
+                raise RuntimeError('布料碰撞资产与绑定不一致，未保存 · ' + target)
+            if collision == 'created':
+                new_physics[row['phys']] = api.EAL.load_asset(row['phys'])
+        if state in ('created', 'updated') or collision in ('created', 'linked'):
             save.append(api.EAL.load_asset(target))
     if result['changed'] and not save_model:
         save.append(obj)
-    for asset in save:
+    # A saved CA must never reference an unsaved, newly generated PHYS.
+    for asset in [*new_physics.values(), *save]:
         if not asset or not api.EAL.save_loaded_asset(asset, only_if_is_dirty=False):
             raise RuntimeError('布料未完整保存，请检查 P4 写入状态 · ' + str(asset))
     if save_model:
         save_model(obj)
     dirty = {p.get_name() for p in api.unreal.EditorLoadingAndSavingUtils.get_dirty_content_packages()}
-    if dirty.intersection([package] + [row['package'] for row in rows]):
-        raise RuntimeError('SK 或 CA 仍有未保存的编辑，请保存后重试')
+    if dirty.intersection([package, *new_physics] + [row['package'] for row in rows]):
+        raise RuntimeError('SK、CA 或新建 PHYS 仍有未保存的编辑，请保存后重试')
     return after, result
 
 
@@ -168,6 +194,7 @@ def run(job, api, model=None, previous_report=None, save_model=None):
             md5 = binding.get('sourceMd5')
             state = 'linked' if not md5 else ('same' if md5.lower() == file_hash(dest / name, 'md5') else 'different')
             row.update(ca=binding['ca'], phys=binding.get('phys'),
+                       physicsState=applied.get('physicsStates', {}).get(binding['ca'].split('.')[0]),
                        state=applied.get('states', {}).get(binding['ca'].split('.')[0], state),
                        sections=[s['index'] for s in report['levels'][0]['sections'] if s.get('guid') == binding['guid']])
         files.append(row)

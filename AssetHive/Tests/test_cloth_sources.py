@@ -36,13 +36,14 @@ class ClothSources(unittest.TestCase):
                                 convert_relative_path_to_full=lambda p: p)
         library = SimpleNamespace(inspect_character_sk=lambda obj: json.dumps(self.report))
         ue = SimpleNamespace(Paths=paths, SkeletalMesh=Mesh, AssetHiveModelCatalogLibrary=library, log=lambda text: None)
-        eal = SimpleNamespace(load_asset=lambda path: Mesh(), get_metadata_tag=lambda obj, tag: self.entry['key'])
+        eal = SimpleNamespace(load_asset=lambda path: Mesh(), get_metadata_tag=lambda obj, tag: self.entry['key'],
+                              does_asset_exist=lambda path: False)
         self.api = SimpleNamespace(unreal=ue, EAL=eal, KEY=module.KEY)
 
     def send(self):
         return cloth.run(self.job, self.api)['entries'][0]
 
-    def auto(self, *, state='same', save=True, count=10, guid='cape'):
+    def auto(self, *, state='same', save=True, count=10, guid='cape', physics='kept', reference=None):
         self.job['autoBind'] = True
         self.report['levels'][0].update(index=0, sections=[dict(index=1, guid='cape', vertices=10, mappingCount=10)])
         self.report['bindings'][0]['sim0'] = True
@@ -53,7 +54,12 @@ class ClothSources(unittest.TestCase):
             self.assertEqual(file['active'], ['Ribbon'])
             self.report['levels'][0]['sections'][0].update(mappingCount=count, guid=guid)
             self.report['bindings'][0]['guid'] = guid
-            return json.dumps(dict(states={file['package']: state}, changed=state != 'same', recovered=False))
+            if reference is not None:
+                self.report['bindings'][0]['phys'] = reference
+            elif physics in ('created', 'linked'):
+                self.report['bindings'][0]['phys'] = file['phys'] + '.' + file['phys'].split('/')[-1]
+            return json.dumps(dict(states={file['package']: state}, physicsStates={file['package']: physics},
+                                   changed=state != 'same' or physics in ('created', 'linked'), recovered=False))
         self.api.unreal.AssetHiveModelCatalogLibrary.process_character_cloth = process
         self.api.unreal.EditorLoadingAndSavingUtils = SimpleNamespace(get_dirty_content_packages=lambda: [])
         self.api.EAL.save_loaded_asset = lambda obj, **kwargs: self.saved.append(obj) is None and save
@@ -75,6 +81,43 @@ class ClothSources(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, '绑定发生变化'):
             self.auto(guid='other')
         self.assertFalse(list(self.base.rglob('current.json')))
+
+    def test_missing_collision_is_saved_before_ca_and_sk_only_once(self):
+        self.report['bindings'][0]['phys'] = ''
+        self.api.EAL.load_asset = lambda path: Mesh() if path == Mesh().get_path_name() else path
+        result = self.auto(physics='created')
+        self.assertEqual(result['files'][0]['physicsState'], 'created')
+        self.assertEqual(self.saved[:2], ['/Game/ClothSim/Collision/PHYS_Upper_Cloth_Cape', '/Game/CA_Cape'])
+        self.assertIsInstance(self.saved[2], Mesh)
+        self.assertEqual(self.auto()['files'][0]['physicsState'], 'kept')
+        self.assertEqual(self.saved, [])
+
+    def test_existing_collision_is_linked_without_writing_it(self):
+        self.report['bindings'][0]['phys'] = ''
+        self.api.EAL.load_asset = lambda path: Mesh() if path == Mesh().get_path_name() else path
+        self.assertEqual(self.auto(state='created', physics='linked')['files'][0]['physicsState'], 'linked')
+        self.assertEqual(len(self.saved), 2)
+        self.assertEqual(self.saved[0], '/Game/CA_Cape')
+        with self.assertRaisesRegex(RuntimeError, '碰撞关联发生变化'):
+            self.auto(state='updated', reference='/Game/Other')
+        self.assertEqual(self.saved, [])
+
+    def test_missing_or_mismatched_physics_cannot_publish(self):
+        self.report['bindings'][0]['phys'] = ''
+        with self.assertRaisesRegex(RuntimeError, '未关联 PHYS'):
+            self.auto(state='created', physics='none')
+        with self.assertRaisesRegex(RuntimeError, '碰撞资产与绑定不一致'):
+            self.auto(physics='created', reference='/Game/Other')
+        self.assertFalse(list(self.base.rglob('current.json')))
+
+    def test_collision_naming_with_and_without_skeletal_slot(self):
+        def package(name, exists=lambda path: False):
+            return cloth.collision_package('/Game/ClothSim', name, 'SK_M01_Suit_Upbody', exists).split('/')[-1]
+        self.assertEqual(package('CA_M01_Suit_Cape'), 'PHYS_M01_Suit_Cloth_Cape')
+        self.assertEqual(package('CA_Cape'), 'PHYS_M01_Suit_Cloth_Cape')
+        self.assertEqual(package('CA_M01_Suit_Upbody_Robe'), 'PHYS_M01_Suit_Cloth_Robe')
+        self.assertEqual(package('CA_M01_Suit_Upbody_Robe', lambda path: True), 'PHYS_M01_Suit_Upbody_Cloth_Robe')
+        self.assertEqual(package('CA_M01_Suit_Upbody', lambda path: path.endswith('_Cloth')), 'PHYS_M01_Suit_Cloth')
 
     def test_save_failure_and_mismatched_companion_do_not_publish(self):
         with self.assertRaisesRegex(RuntimeError, '未完整保存'):
