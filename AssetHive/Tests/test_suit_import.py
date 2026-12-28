@@ -462,6 +462,63 @@ class SuitImportTests(unittest.TestCase):
         self.assertFalse(module.legacy_blockout_key_matches(entry,old.replace('owner:','other:'),saved))
         self.assertFalse(module.legacy_blockout_key_matches({**entry,'config':{}},old,saved))
 
+    def test_suit_progress_reserves_apply_steps_and_preserves_stage(self):
+        with patch.object(module.unreal, 'log', create=True) as log:
+            module.inspect_progress({'phase': 'inspect'}, 80, 'SK')
+            module.inspect_progress({'phase': 'apply'}, 80, 'SK')
+            self.assertEqual([call.args[0] for call in log.call_args_list],
+                             ['AssetHiveSuitProgress:80|SK', 'AssetHiveSuitProgress:24|SK'])
+
+    def test_desktop_texture_cache_needs_matching_path_version_and_file_identity(self):
+        import hashlib, json, os, tempfile
+        from assethive_suit_cache import desktop_texture_hashes
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, ASSETHIVE_CHARACTER_INSPECTION_CACHE=directory):
+            source = pathlib.Path(directory) / 'Body_D.tga'
+            source.write_bytes(b'body texture')
+            path = str(source)
+            stat = source.stat()
+            entry = dict(sourcePath=path, sourceHash=hashlib.sha256(source.read_bytes()).hexdigest(), kind='texture')
+            md5 = hashlib.md5(source.read_bytes()).hexdigest()
+            stamp = list(map(str, (stat.st_size, stat.st_ino, getattr(stat, 'st_birthtime_ns', stat.st_ctime_ns), stat.st_mtime_ns)))
+            cache = source.parent / ('file-' + hashlib.sha256(path.encode('utf8')).hexdigest() + '.json')
+            proof = dict(value=dict(entry), texture=dict(stamp=stamp, md5=md5))
+            cache.write_text(json.dumps(proof), encoding='utf8')
+            self.assertEqual(desktop_texture_hashes(path, entry['sourceHash'], stat), (entry['sourceHash'], md5))
+            self.assertIsNone(desktop_texture_hashes(path, '1' * 64, stat))
+            for n in range(4):
+                stale = stamp.copy()
+                stale[n] = 'stale'
+                cache.write_text(json.dumps(dict(proof, texture=dict(stamp=stale, md5=md5))), encoding='utf8')
+                self.assertIsNone(desktop_texture_hashes(path, entry['sourceHash'], stat))
+            cache.write_text(json.dumps(dict(proof, value=dict(entry, sourcePath='other'))), encoding='utf8')
+            self.assertIsNone(desktop_texture_hashes(path, entry['sourceHash'], stat))
+            cache.write_text('invalid', encoding='utf8')
+            data = types.SimpleNamespace(get_tag_value=lambda key: json.dumps([{'FileMD5': md5}]))
+            with patch.object(module.EAL, 'find_asset_data', return_value=data, create=True), \
+                 patch.object(module, 'read_source_hashes', wraps=module.read_source_hashes) as fallback:
+                self.assertTrue(module.imported_source_matches(Asset('', '/Game/T.T', {}), entry))
+                fallback.assert_called_once_with(path)
+
+    def test_session_digest_rechecks_both_file_stamp_and_live_ue_digest(self):
+        import hashlib, json, tempfile, runpy
+        with tempfile.TemporaryDirectory() as directory:
+            source = pathlib.Path(directory) / 'Body_D.tga'
+            source.write_bytes(b'old')
+            entry = dict(sourcePath=str(source), sourceHash=hashlib.sha256(b'old').hexdigest())
+            obj = Asset('', '/Game/T.T', {})
+            tags = [{'FileMD5': hashlib.md5(b'old').hexdigest()}]
+            data = types.SimpleNamespace(get_tag_value=lambda key: json.dumps(tags))
+            with patch.object(module.EAL, 'find_asset_data', return_value=data, create=True):
+                self.assertTrue(module.imported_source_matches(obj, entry))
+                next_job = runpy.run_path(module.__file__)['imported_source_matches']
+                with patch('builtins.open', side_effect=AssertionError('duplicate network read')):
+                    self.assertTrue(next_job(obj, entry))
+                    tags[0]['FileMD5'] = hashlib.md5(b'new').hexdigest()
+                    self.assertFalse(next_job(obj, entry))
+                source.write_bytes(b'replacement')
+                tags[0]['FileMD5'] = hashlib.md5(b'old').hexdigest()
+                self.assertFalse(next_job(obj, entry))
+
     def test_mesh_native_import_proof_includes_same_size_skin_weight_changes(self):
         import hashlib, json, tempfile
         with tempfile.TemporaryDirectory() as directory:
@@ -1526,6 +1583,34 @@ class SuitImportTests(unittest.TestCase):
         renamed = {**entry, 'targetPath': '/Game/Characters/Monster/Renamed/Weapon/SK_WP_Renamed_Bell'}
         module.preserve_existing_character_layout(renamed, previous)
         self.assertIn('/Renamed/', renamed['targetPath'])
+
+    def test_hero_sibling_does_not_create_in_another_outfit(self):
+        root = module.ROOT + 'Male_01/Mesh/M01_Example'
+        branch = '/Mesh/SkeletalMesh/SK_M01_Example_Head'
+        self.assertFalse(module.associated_directory_is_local(root + branch, root + '1' + branch))
+        self.assertTrue(module.associated_directory_is_local(root + branch, root + '/Legacy' + branch))
+        entry = {'kind': 'skeletalMesh', 'targetPath': root + branch,
+                 'ownerRename': {'fromRoot': root + '1', 'toRoot': root, 'previousMeshPath': root + '1' + branch}}
+        self.assertEqual(module.previous_suit_mesh(entry), root + '1' + branch)
+        entry['ownerRename']['previousMeshPath'] = root + '2' + branch
+        self.assertEqual(module.previous_suit_mesh(entry), '')
+
+    def test_refresh_only_missing_local_packages_within_character_content(self):
+        from unittest.mock import Mock
+        registry = Mock()
+        paths = types.SimpleNamespace(project_content_dir=lambda: 'D:/Content/', convert_relative_path_to_full=lambda p:p)
+        helpers = types.SimpleNamespace(get_asset_registry=lambda: registry)
+        with patch.object(module.unreal, 'Paths', paths, create=True), \
+             patch.object(module.unreal, 'AssetRegistryHelpers', helpers, create=True), \
+             patch.object(module.EAL, 'does_asset_exist', lambda p: p.endswith('Known'), create=True), \
+             patch.object(module.os.path, 'isfile', lambda p: 'Absent' not in p):
+            module.rescan_local_suit_files(['/Game/Characters/A/MI_Known', '/Game/Characters/A/MI_Fresh.MI_Fresh',
+                                           '/Game/Characters/A/MI_Fresh', '/Game/Characters/A/Absent',
+                                           module.TEMPLATE + 'MI_Suit', '/Game/MaterialLibrary/Other',
+                                           '/Game/Characters/../Other', '/Engine/MI_Other'])
+        registry.scan_files_synchronous.assert_called_once_with([
+            'D:/Content/Characters/A/MI_Fresh.uasset',
+            'D:/Content/MaterialLibrary/Character/MI_Suit_ComplexShading/MI_Suit.uasset'], True)
 
     def test_new_resource_uses_uniquely_associated_directory(self):
         canonical = self.entry['targetPath'].rsplit('/', 1)[0]

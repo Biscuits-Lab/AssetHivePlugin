@@ -33,6 +33,32 @@ class NativeSkeletonSourceTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, '变化'):
                     module.native_source_skeleton_bones(entry)
 
+    def test_new_job_reuses_only_unchanged_fbx_and_gets_its_own_bone_list(self):
+        import os
+        import runpy
+        with tempfile.TemporaryDirectory() as directory:
+            source = pathlib.Path(directory) / 'rig.fbx'
+            source.write_bytes(b'rig1')
+            stamp = source.stat()
+            entry = {'sourcePath': str(source), 'sourceHash': hashlib.sha256(b'rig1').hexdigest()}
+            parsed = types.SimpleNamespace(get_editor_property=lambda name: object())
+            catalog = types.SimpleNamespace(parse_link_mesh_source=Mock(return_value=parsed),
+                get_link_skeleton_bones=Mock(return_value='[{"name":"root","parent":""}]'),
+                release_link_mesh_source=Mock())
+            with patch.object(module.unreal, 'AssetHiveModelCatalogLibrary', catalog, create=True), \
+                 patch.object(module.unreal, 'SkeletalMesh', return_value=object(), create=True):
+                first = runpy.run_path(module.__file__)['native_source_skeleton_bones'](entry)
+                first[0]['name'] = 'local only'
+                check = runpy.run_path(module.__file__)['native_source_skeleton_bones']
+                self.assertEqual(check(entry)[0]['name'], 'root')
+                self.assertEqual(catalog.parse_link_mesh_source.call_count, 1)
+                source.write_bytes(b'rig2')
+                os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                with self.assertRaisesRegex(RuntimeError, '变化'):
+                    check(entry)
+                check(dict(entry, sourceHash=hashlib.sha256(b'rig2').hexdigest()))
+                self.assertEqual(catalog.parse_link_mesh_source.call_count, 2)
+
     def test_failed_parse_is_released_and_never_cached(self):
         with tempfile.TemporaryDirectory() as directory:
             source = pathlib.Path(directory) / 'rig.fbx'

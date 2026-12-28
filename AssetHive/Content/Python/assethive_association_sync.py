@@ -244,6 +244,12 @@ def prepare(job, api):
                 raise RuntimeError('同一资产存在多个已关联对象，请联系 TA 核对重复记录')
             names = [entry['name'], os.path.basename(entry.get('sourcePath', '')), *entry.get('associationNames', [])]
             matches = sorted(authoritative) if authoritative else unique_candidates(names, index.get(classes[entry['kind']], []))
+            # A renamed, untagged intake mesh may only be identifiable through
+            # its exact last successful path. Validate type and owner below.
+            if not matches and job.get('pathOnly') and hasattr(api, 'previous_suit_mesh'):
+                historical = api.previous_suit_mesh(entry)
+                if historical and in_scope(historical) and api.load(historical):
+                    matches = [historical]
             references = referenced_candidates(entry, entries, api) if entry['kind'] in ('material', 'texture') else []
             if len(shared_keys) > 1:
                 entry['associationReferencePaths'] = sorted(set(references) | shared_paths | authoritative

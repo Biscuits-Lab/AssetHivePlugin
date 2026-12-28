@@ -103,6 +103,16 @@ def protect_reimport(obj, entry, row, prior, api, delivery=None):
         if obj.get_editor_property('mesh_clothing_assets'):
             raise RuntimeError('当前 SK 有布料引用，请更新插件并核对布料后再重导')
         return
+    # A clothing reference alone already rules out an unprotected FBX
+    # replacement. Do not wait for a render build just to reach that decision.
+    # Empty or unreadable references prove nothing: still check orphan mappings.
+    if not delivery or not delivery.get('pointSource'):
+        try:
+            references = obj.get_editor_property('mesh_clothing_assets')
+        except Exception:
+            references = None
+        if references:
+            raise RuntimeError('已保护现有布料引用，未重导模型。请在布料页补齐与新版 SK 匹配的同名标记 FBX 和配套 USD。')
     report = read_mesh(obj, library)
     sections = [s for level in report['levels'] for s in level['sections']]
     bound = [s for s in sections if s.get('guid')]

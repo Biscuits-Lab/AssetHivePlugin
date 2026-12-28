@@ -6,6 +6,8 @@ import re
 import traceback
 import time
 import unreal
+from assethive_suit_cache import (desktop_texture_hashes, skeleton_source_bones as _skeleton_source_bones,
+                                  source_hashes as _texture_source_hashes)
 
 EAL = unreal.EditorAssetLibrary
 MEL = unreal.MaterialEditingLibrary
@@ -1068,9 +1070,6 @@ def imported_bone_name(name):
     return re.sub(r'[.,/`%]', '_', name.rsplit(':', 1)[-1]).strip().replace(' ', '-').lower()
 
 
-_skeleton_source_bones = {}
-
-
 def native_source_skeleton_bones(entry):
     """Use the UE FBX importer on a private transient rig, never the shared rig."""
     catalog = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
@@ -1080,11 +1079,11 @@ def native_source_skeleton_bones(entry):
     source = entry['sourcePath']
     stat = os.stat(source)
     key = (source, entry.get('sourceHash'), stat.st_size, stat.st_mtime_ns)
-    if key in _skeleton_source_bones:
-        return _skeleton_source_bones[key]
     with open(source, 'rb') as stream:
         if hashlib.file_digest(stream, 'sha256').hexdigest() != entry.get('sourceHash'):
             raise RuntimeError('绑定文件在检查后发生变化，请重新检查。')
+    if key in _skeleton_source_bones:
+        return json.loads(_skeleton_source_bones[key])
     parsed = None
     try:
         # No assigned Skeleton: even a hierarchy conflict cannot touch the real one.
@@ -1099,7 +1098,7 @@ def native_source_skeleton_bones(entry):
             raise RuntimeError('绑定文件在解析过程中发生变化，请重新检查。')
         if len(_skeleton_source_bones) >= 64:
             _skeleton_source_bones.clear()
-        _skeleton_source_bones[key] = bones
+        _skeleton_source_bones[key] = json.dumps(bones)
         return bones
     finally:
         if parsed:
@@ -1294,6 +1293,8 @@ def validate_entry(entry, deleted_owners=()):
         if skeleton and catalog and hasattr(catalog, 'get_link_skeleton_bones'):
             entry['targetBones'] = json.loads(catalog.get_link_skeleton_bones(skeleton))
         if not owned and not isinstance(skeleton, unreal.Skeleton):
+            if (entry.get('skeletonPath') or '').startswith(ROOT):
+                raise RuntimeError('公共骨架不可用，请核对 P4 同步和 UE 工程：' + entry['skeletonPath'])
             raise RuntimeError('请指定有效的已有 Skeleton；此 SK 暂不导入')
         if weapon_physics_enabled(entry) and not reuses_assigned_physics(entry):
             validate_weapon_helper(entry, entry['config'].get('physicsAssetPath', ''), entry['key'] + ':physics', unreal.PhysicsAsset, deleted_owners)
@@ -1417,7 +1418,7 @@ def validate_entry(entry, deleted_owners=()):
             return
         parent = load(entry['config'].get('parentPath'))
         if not parent or not entry['config']['parentPath'].startswith(TEMPLATE):
-            raise RuntimeError('套装母材质模板缺失')
+            raise RuntimeError('套装母材质模板缺失，请核对 P4 同步和 UE 工程：' + (entry['config'].get('parentPath') or '未指定路径'))
         parameters = material_parameters(parent)
         if not MEL.get_material_instance_static_switch_parameter_value(parent, 'Use VT'):
             raise RuntimeError('套装模板未启用 Use VT；请核对工程模板')
@@ -1506,7 +1507,45 @@ def normalize_character_lod_policy(job):
                     config.pop(key, None)
 
 
+def rescan_local_suit_files(paths):
+    """After a P4 sync the editor may not yet have indexed these exact packages."""
+    if not (hasattr(unreal, 'AssetRegistryHelpers') and hasattr(unreal, 'Paths')
+            and hasattr(EAL, 'does_asset_exist')):
+        return
+    files = set()
+    for path in set(paths):
+        package = (path or '').split('.', 1)[0]
+        if (not package.startswith(('/Game/Characters/', TEMPLATE))
+                or not re.fullmatch(r'/Game/(?:\w+/)*\w+', package)
+                or EAL.does_asset_exist(package)):
+            continue
+        relative = package[len('/Game/'):] + '.uasset'
+        filename = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_content_dir() + relative)
+        if os.path.isfile(filename):
+            files.add(filename)
+    if files:
+        unreal.AssetRegistryHelpers.get_asset_registry().scan_files_synchronous(sorted(files), True)
+
+
+def previous_suit_mesh(entry):
+    rename = entry.get('ownerRename') or {}
+    old = rename.get('previousMeshPath', '')
+    before, after = rename.get('fromRoot', ''), rename.get('toRoot', '')
+    branch = {'skeletalMesh': '/Mesh/SkeletalMesh/SK_', 'staticMesh': '/Mesh/StaticMesh/SM_'}.get(entry['kind'])
+    if (branch and before.startswith(ROOT) and before.rpartition('/')[0] == after.rpartition('/')[0]
+            and entry['targetPath'].startswith(after + branch) and old.startswith(before + branch)
+            and re.fullmatch(r'/Game/(?:\w+/)*\w+', old)):
+        return old
+    return ''
+
+
 def associated_directory_is_local(canonical, existing):
+    # Hero outfits have an outer Mesh folder as well as an inner one. An old
+    # sibling location is not authority to create a new mesh in another outfit.
+    if canonical.startswith(ROOT) and canonical.rsplit('/', 1)[-1].startswith(('SK_', 'SM_')):
+        outfit = canonical.rpartition('/Mesh/')[0]
+        if '/Mesh/' in outfit and not existing.casefold().startswith(outfit.casefold() + '/'):
+            return False
     # An individual public material link is not a folder relocation. Material
     # siblings may follow a legacy directory only inside their own character.
     if not canonical.rsplit('/', 1)[-1].startswith(('MI_', 'M_')):
@@ -1546,7 +1585,16 @@ def formal_blockout_repairs(entry, obj, planned):
     return repairs
 
 
+def inspect_progress(job, percent, stage):
+    # Apply revalidates the plan first. Keep both phases on one increasing scale.
+    if job.get('phase') == 'apply':
+        percent = int(percent * 0.3)
+    if hasattr(unreal, 'log'):
+        unreal.log('AssetHiveSuitProgress:%d|%s' % (percent, stage))
+
+
 def inspect(job):
+    inspect_progress(job, 2, '正在查找 UE 中已关联的资源…')
     from types import SimpleNamespace
     import assethive_association_sync as association_rules
     association_api = SimpleNamespace(**globals())
@@ -1559,6 +1607,12 @@ def inspect(job):
     normalize_character_lod_policy(job)
     normalize_shared_blockout(job)
     normalize_monster_weapon_names(job)
+    # A long-running editor may predate the P4 sync. Resolve the known files
+    # before matching existing assets so a missed package is never a new import.
+    rescan_local_suit_files(path for suit in job['suits'] for item in suit['entries']
+                            if item['targetPath'].startswith(ROOT)
+                            for path in (item['targetPath'], previous_suit_mesh(item), item.get('skeletonPath'),
+                                         (item.get('config') or {}).get('parentPath')) if path)
     if job.get('autoAssociate') and not job.get('associationSync'):
         import assethive_auto_association
         assethive_auto_association.prepare(job, association_api)
@@ -1642,9 +1696,13 @@ def inspect(job):
                 library.release_link_mesh_source(model)
             if parsed_reference:
                 library.release_link_mesh_source(parsed_reference)
+    inspect_progress(job, 14, '正在核对材质和模型的对应关系…')
     assethive_material_handoff.prepare(job, saved_material_entry,
                                       lambda key: records.get(key, {}).get('path') or planned.get(key, {}).get('targetPath'),
                                       material_geometry_matches)
+    rescan_local_suit_files(path for suit in job['suits'] for item in suit['entries']
+                            if item['kind'] in ('skeletalMesh', 'staticMesh') and item['targetPath'].startswith(ROOT)
+                            for path in item.get('externalMaterials', {}).values())
     deleted_owners = set(job.get('deletedOwnerIds', [])) - {suit['assetId'] for suit in job['suits']}
     resources = [(suit, entry) for suit in job['suits'] for entry in suit['entries']]
     planned_statics = {entry['targetPath'].split('.', 1)[0].casefold() for _, entry in resources if entry['kind'] == 'staticMesh'}
@@ -1665,6 +1723,7 @@ def inspect(job):
             located[entry['key']] = [obj]
         elif previous:
             unresolved.append(entry['key'])
+    inspect_progress(job, 20, '正在核对 UE 资源归属…')
     # Query every identity, so copying an owned asset also surfaces an ambiguity.
     indexed = owned_objects(list({entry['key'] for _, entry in resources}
                                  | {key for keys in legacy_keys.values() for key in keys}))
@@ -1673,7 +1732,10 @@ def inspect(job):
             located[key] = matches
     rows = []
     replacing = {}
-    for suit, entry in resources:
+    for position, (suit, entry) in enumerate(resources):
+        label = '正在检查骨架' if entry['kind'] == 'skeletalMesh' else '正在检查资源'
+        inspect_progress(job, 25 + position * 50 // len(resources),
+                         '%s %d/%d · %s' % (label, position + 1, len(resources), entry['name']))
         row = {'assetId': suit['assetId'], 'key': entry['key'], 'name': entry['name'], 'kind': entry['kind'],
                'partSlot': entry.get('partSlot', ''), 'targetPath': entry['targetPath'], 'status': 'ready', 'action': 'added', 'message': ''}
         try:
@@ -1705,6 +1767,9 @@ def inspect(job):
                 if len(legacy_matches) > 1:
                     raise RuntimeError('多个旧 AssetHive 归属对象符合当前资源，不能自动选择')
             obj = matches[0] if matches else target_obj or (legacy_matches[0] if legacy_matches else None)
+            prior_mesh = previous_suit_mesh(entry)
+            if not obj and prior_mesh:
+                raise RuntimeError('UE 未找到已关联的套装模型，请同步新旧目录后重新检查，未创建副本。' + prior_mesh)
             previous = records.get(entry['key'], {})
             previous_obj = load(previous.get('path'))
             if obj and not association_rules.material_stage_matches(entry, obj, association_api):
@@ -1876,7 +1941,8 @@ def inspect(job):
                                                   else '未配置减面设置：' + '、'.join('LOD' + str(index) for index in lod_report['missing']) + '；本次仍可发送美术模型')
 
                     # A manually moved object stays where the user put it unless the canonical name changed.
-                    if previous.get('targetPath') and not same_ue_package(previous['targetPath'], entry['targetPath']):
+                    move_from = object_path(obj) if prior_mesh else previous.get('targetPath')
+                    if move_from and not same_ue_package(move_from, entry['targetPath']):
                         collision = load(entry['targetPath'])
                         if collision and collision != obj:
                             raise RuntimeError('改名目标已被其他 UE 对象占用')
@@ -1970,6 +2036,7 @@ def inspect(job):
     import assethive_shared_references
     from types import SimpleNamespace
     shared_keys = {key for _, entry in resources for key in entry.get('sharedReferenceKeys', [])}
+    inspect_progress(job, 76, '正在核对共享材质和贴图…')
     shared_index = owned_objects(list(shared_keys)) if shared_keys else {}
     shared_api = SimpleNamespace(**globals())
     shared_api.owned_objects = lambda keys: {key: shared_index.get(key, []) for key in keys}
@@ -1990,17 +2057,20 @@ def inspect(job):
             row.update(status='blocked', message=str(error))
     # Compute protection after repairs and conflict decisions, before hashing the plan.
     import assethive_sk_inventory
-    for _, entry in resources:
+    meshes = [entry for _, entry in resources if entry['kind'] == 'skeletalMesh']
+    for position, entry in enumerate(meshes):
         row = row_by_key[entry['key']]
-        if entry['kind'] != 'skeletalMesh' or row['status'] in ('blocked', 'missing') or row['action'] in ('unchanged', 'retained', 'repair', 'renamed', 'relinked'):
+        if row['status'] in ('blocked', 'missing') or row['action'] in ('unchanged', 'retained', 'repair', 'renamed', 'relinked'):
             continue
         try:
+            inspect_progress(job, 80 + position * 16 // len(meshes), '正在核对布料引用与分区 · ' + entry['name'])
             model = load(row.get('path') or entry['targetPath'])
             if model:
                 assethive_sk_inventory.protect_reimport(model, entry, row, receipt(model, records.get(entry['key'])),
                                                        association_api, job.get('clothDeliveries', {}).get(entry['key']))
         except Exception as error:
             row.update(status='blocked', message=str(error))
+    inspect_progress(job, 97, '正在汇总本次变更…')
     current_keys = {entry['key'] for _, entry in resources}
     for suit in job['suits']:
         if suit.get('selectedSlot'):
@@ -2389,11 +2459,12 @@ def import_file(entry, destination):
     return obj
 
 
-_texture_source_hashes = {}
-
-
 def texture_source_matches(obj, entry, saved=None):
     return entry.get('kind') == 'texture' and imported_source_matches(obj, entry, saved)
+
+
+def source_signature(path, stat, digest):
+    return (path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, digest)
 
 
 def imported_source_matches(obj, entry, saved=None):
@@ -2412,21 +2483,30 @@ def imported_source_matches(obj, entry, saved=None):
             return False
         path = entry['sourcePath']
         stat = os.stat(path)
-        cache_key = (path, stat.st_size, stat.st_mtime_ns, entry['sourceHash'])
+        cache_key = source_signature(path, stat, entry['sourceHash'])
         hashes = _texture_source_hashes.get(cache_key)
         if hashes is None:
-            sha, md5 = hashlib.sha256(), hashlib.md5()
-            with open(path, 'rb') as source:
-                for block in iter(lambda: source.read(1024 * 1024), b''):
-                    sha.update(block)
-                    md5.update(block)
-            hashes = (sha.hexdigest(), md5.hexdigest())
+            if entry.get('kind') == 'texture':
+                hashes = desktop_texture_hashes(path, entry['sourceHash'], stat)
+            if hashes is None:
+                hashes = read_source_hashes(path)
+            if source_signature(path, os.stat(path), entry['sourceHash']) != cache_key:
+                return False
             if len(_texture_source_hashes) >= 256:
                 _texture_source_hashes.clear()
             _texture_source_hashes[cache_key] = hashes
         return hashes == (entry['sourceHash'], imported)
     except (AttributeError, OSError, ValueError, TypeError, KeyError, RuntimeError):
         return False
+
+
+def read_source_hashes(path):
+    sha, md5 = hashlib.sha256(), hashlib.md5()
+    with open(path, 'rb') as source:
+        for block in iter(lambda: source.read(4 * 1024 * 1024), b''):
+            sha.update(block)
+            md5.update(block)
+    return sha.hexdigest(), md5.hexdigest()
 
 
 def texture_properties(entry):
@@ -2602,7 +2682,7 @@ def apply_job(job):
             progress.make_dialog(False)
         current_item = 0
         for index, row in enumerate(checked['entries']):
-            unreal.log('AssetHiveSuitProgress:%d|%d/%d · %s' % (int(index * 100 / max(1, len(checked['entries']))), index + 1, len(checked['entries']), row['name']))
+            unreal.log('AssetHiveSuitProgress:%d|%d/%d · %s' % (30 + int(index * 70 / max(1, len(checked['entries']))), index + 1, len(checked['entries']), row['name']))
             if row['action'] not in ('unchanged', 'retained'):
                 current_item += 1
                 progress.enter_progress_frame(1, progress_label + ' %d/%d' % (current_item, pending_count))

@@ -51,6 +51,24 @@ class SkInventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, '已保护'):
             inventory.protect_reimport(Mesh(), model, row, {}, api, delivery)
 
+    def test_known_reference_without_markers_never_waits_for_render_build(self):
+        model = Mesh()
+        model.get_editor_property = lambda key: [object()] if key == 'mesh_clothing_assets' else []
+        api = SimpleNamespace(unreal=SimpleNamespace(AssetHiveModelCatalogLibrary=native([], [{}])),
+                              same_mesh_source=lambda *_: False)
+        with patch.object(inventory, 'read_mesh', side_effect=AssertionError('unexpected full inventory')):
+            for delivery in (None, {'sources': [{'name': 'CA_Cape.usd'}]}):
+                with self.assertRaisesRegex(RuntimeError, '已保护现有布料引用'):
+                    inventory.protect_reimport(model, {}, dict(action='updated'), {}, api, delivery)
+
+    def test_empty_references_still_protect_orphan_section_mappings(self):
+        model = Mesh()
+        model.get_editor_property = lambda key: []
+        api = SimpleNamespace(unreal=SimpleNamespace(AssetHiveModelCatalogLibrary=native([], [dict(totalMappings=1)])),
+                              same_mesh_source=lambda *_: False)
+        with self.assertRaisesRegex(RuntimeError, '已阻止'):
+            inventory.protect_reimport(model, {}, dict(action='updated'), {}, api)
+
     def test_reimport_protected_even_if_reference_has_no_sections(self):
         for bindings, sections in [([dict(guid='cape')], [{}]), ([], [dict(guid='missing')]),
                                    ([], [dict(totalMappings=1)])]:
