@@ -1652,13 +1652,6 @@ static int32 EqualizePlantWindCardSeams(int32 VertexCount,
 struct FPlantAssetProfile {
   FString SubtypeFolder;  // Vegetation 下的子类目录，未识别时留空
   int32 MaxLOD0Triangles = 0;
-  // _OPAQUE 裁切变体的面数档。这里给的是**上限**（Nanite 保留百分比的预算基线），
-  // 不是分配值：生成侧（AssetHive）按下限..上限之间按结构复杂度分配，只要不超过
-  // 上限，这里的保留百分比就是 100% —— 生成多少渲染多少，既不裁剪也不浪费。
-  // 实测固定 10 万档时复杂资产（itx1dbp_01，4.73M 候选）减面比被推到 47:1，
-  // 轮廓边缘被压得不规整；生成侧放开到 15 万后减面比回到 31:1。
-  // 0 = 沿用 MaxLOD0Triangles（Tree / Micro / Hero 没有单独放宽）。
-  int32 MaxLOD0TrianglesOpaque = 0;
   bool bNanite = true;
   bool bHandleCollision = false;
   bool bTrunkCollision = false;
@@ -1677,9 +1670,9 @@ static FPlantAssetProfile ResolvePlantAssetProfile(
   FPlantAssetProfile Profile;
   if (HasMicroPlantTag(Tags)) {
     Profile.SubtypeFolder = TEXT("Micro");
-    Profile.MaxLOD0Triangles = 500;
+    Profile.MaxLOD0Triangles = 5000;
     Profile.bHandleCollision = true;
-    Profile.bNanite = false;
+    Profile.bNanite = true;
     Profile.TextureMaxSize = 1024;
     Profile.bAllowVirtualTexture = false;
     return Profile;
@@ -1710,12 +1703,11 @@ static FPlantAssetProfile ResolvePlantAssetProfile(
   // 标准植被子类优先；仅来源标签的旧 Bridge 记录再按库分类分档。
   const bool bExplicitTree = HasAssetTag(Tags, TEXT("Tree"));
   const bool bExplicitHero = HasAssetTag(Tags, TEXT("HeroFoliage"));
-  const bool bExplicitBush = HasAssetTag(Tags, TEXT("Bush"));
+  const bool bExplicitBush = HasAssetTag(Tags, TEXT("Bush")) || HasAssetTag(Tags, TEXT("Shrub"));
   const bool bExplicitGrass = HasAssetTag(Tags, TEXT("Grass"));
   if (bShrubCategory && !(bExplicitTree || bExplicitHero || bExplicitBush || bExplicitGrass)) {
     Profile.SubtypeFolder = TEXT("Bush");
     Profile.MaxLOD0Triangles = 35000;
-    Profile.MaxLOD0TrianglesOpaque = 300000;
     Profile.bHandleCollision = true;
     if (bMegascansPlant) {
       Profile.SyntheticWind = EPlantSyntheticWind::Branch1Branch2UV3;
@@ -1733,7 +1725,6 @@ static FPlantAssetProfile ResolvePlantAssetProfile(
   if (bExplicitBush && !bExplicitHero) {
     Profile.SubtypeFolder = TEXT("Bush");
     Profile.MaxLOD0Triangles = 35000;
-    Profile.MaxLOD0TrianglesOpaque = 300000;
     Profile.bHandleCollision = true;
     if (bMegascansPlant) {
       Profile.SyntheticWind = EPlantSyntheticWind::Branch1Branch2UV3;
@@ -1742,8 +1733,7 @@ static FPlantAssetProfile ResolvePlantAssetProfile(
   }
   if (bExplicitGrass && !bExplicitHero) {
     Profile.SubtypeFolder = TEXT("Grass");
-    Profile.MaxLOD0Triangles = 10000;
-    Profile.MaxLOD0TrianglesOpaque = 150000;
+    Profile.MaxLOD0Triangles = bMegascansPlant ? 20000 : 10000;
     Profile.bHandleCollision = true;
     if (bMegascansPlant) {
       Profile.SyntheticWind = EPlantSyntheticWind::Branch1;
@@ -1764,8 +1754,7 @@ static FPlantAssetProfile ResolvePlantAssetProfile(
   Profile.SubtypeFolder = TEXT("Grass");
   if (!PlantCategory.IsEmpty()) {
     // 有库分类说明是带完整分类信息的植被（Megascans）：套用 Grass 档的面数与碰撞设置。
-    Profile.MaxLOD0Triangles = 10000;
-    Profile.MaxLOD0TrianglesOpaque = 150000;
+    Profile.MaxLOD0Triangles = bMegascansPlant ? 20000 : 10000;
     Profile.bHandleCollision = true;
     if (bMegascansPlant) {
       Profile.SyntheticWind = bFernWindCategory ? EPlantSyntheticWind::Fern
@@ -1838,9 +1827,7 @@ struct FEnvironmentAssetProfile {
   bool bBaseFamily = true;
   bool bHighResPreset = true;
   bool bMask = false;
-  // Temp 标记：临时/草稿资产。命中后资产文件夹加 Temp_ 前缀，
-  // 且对象名带上 Temp 段（SM_Env_Temp_* / T_Env_Temp_* / MI_Env_Temp_*），
-  // 便于在引擎里与正式资产一眼区分、后续整批清理。
+  // 临时件目录以 Temp_ 开头，物件名后追加 _Temp。
   bool bTemp = false;
 };
 
@@ -1858,7 +1845,7 @@ static FEnvironmentAssetProfile ResolveEnvironmentAssetProfile(
   // 只是额外获得 Temp_ 文件夹前缀与 Temp 对象名段。
   // 用内层 lambda 完成分类，最后统一套用 Temp，避免在每个提前 return 处重复处理。
   const bool bTemp = HasAssetTag(Tags, TEXT("Temp"));
-  FEnvironmentAssetProfile Profile = [&Tags, bTemp]() {
+  FEnvironmentAssetProfile Profile = [&Tags]() {
     FEnvironmentAssetProfile Resolved;
     // 第三方资产（2026-10-28 定稿）：3D Assets 里凡是第三方（ThirdParty 标准标签，或 tags 里
     // 的 Megascans / PBRMAX 来源标记），**即使另带分类标签**（Props / Kits / Destructible /
@@ -1886,12 +1873,12 @@ static FEnvironmentAssetProfile ResolveEnvironmentAssetProfile(
       Resolved.TypePrefix = TEXT("Kit");
       Resolved.FolderName = TEXT("Kit");
       Resolved.bBaseFamily = true;
-      Resolved.bHighResPreset = false;
+      Resolved.bHighResPreset = HasAssetTag(Tags, TEXT("MEGA"));
       return Resolved;
     }
     if (HasAssetTag(Tags, TEXT("Destructible"))) {
       Resolved.TypeKey = TEXT("Destructible");
-      Resolved.TypePrefix = TEXT("Dest");
+      Resolved.TypePrefix = TEXT("Destructible");
       Resolved.FolderName = TEXT("Destructible");
       Resolved.bBaseFamily = false;
       Resolved.bHighResPreset = true;
@@ -1901,7 +1888,7 @@ static FEnvironmentAssetProfile ResolveEnvironmentAssetProfile(
       // Temp + Props（2026-10-29 修订）：Temp 只是 Zion 变体与目录层，分类仍按 Props ——
       // 目录 Props/Temp、命名走 Zion 规格（不带 Prop 段、无 _<ID>）、预算按 Props 固定档。
       Resolved.TypeKey = TEXT("Props");
-      Resolved.TypePrefix = TEXT("Prop");
+      Resolved.TypePrefix = TEXT("Props");
       Resolved.FolderName = TEXT("Props");
       Resolved.bBaseFamily = true;
       Resolved.bHighResPreset = false;
@@ -1915,18 +1902,14 @@ static FEnvironmentAssetProfile ResolveEnvironmentAssetProfile(
     } else if (HasAssetTag(Tags, TEXT("PBRMAX"))) {
       Resolved.TypeKey = TEXT("PBRMAX");
     }
-    Resolved.FolderName = TEXT("Objects");
+    Resolved.FolderName = HasAssetTag(Tags, TEXT("Nature")) && !IsThirdPartyAsset(Tags)
+                              ? TEXT("Nature") : TEXT("Objects");
     Resolved.bBaseFamily = true;
     Resolved.bHighResPreset = true;
     return Resolved;
   }();
   Profile.bTemp = bTemp;
   if (bTemp) {
-    // 对象名段：SM_Env_Temp_<名>_<ID> / T_Env_Temp_<名>_<ID>_<槽位> /
-    //           MI_Env_Temp_<名>_<ID>_<变体>（TypePrefix 为空时即 Env_Temp_*）。
-    Profile.TypePrefix = Profile.TypePrefix.IsEmpty()
-                             ? FString(TEXT("Temp"))
-                             : FString::Printf(TEXT("Temp_%s"), *Profile.TypePrefix);
     Profile.bBaseFamily = false;
   }
   return Profile;
@@ -1974,12 +1957,7 @@ static FString ResolveThirdPartyCategoryFolder(const FString &CategoryFolder,
                                   : CategoryFolder / TEXT("ThirdParty");
 }
 
-// Temp 子目录（2026-10-28 修订）：Temp 资产在**各自的分类目录下**再建一层 Temp ——
-//   Temp + Kits → Kit/Temp；Temp + Props → Props/Temp；Temp + Dressing / 第三方 →
-//   Objects/Temp；Temp + Destructible → Destructible/Temp。
-// 这样既保留分类归属（美术按分类找资产），又能按 Temp 层整批清理。
-// 只对**非 Zion 资产**生效：Zion 资产（zionTags 非空）走用户自选的二级目录体系。
-// 资产文件夹名仍带 Temp_ 前缀、对象名仍带 Temp 段。
+// 仅用于寻找旧版 Temp 子目录。新建资产直接使用各自的分类目录。
 static FString ResolveTempCategoryFolder(const FString &CategoryFolder,
                                          bool bTempAsset, bool bIsZionAsset) {
   if (!bTempAsset || bIsZionAsset) {
@@ -2319,9 +2297,97 @@ static FString BuildEnvironmentObjectStem(const FEnvironmentAssetProfile &Profil
   if (Stem.IsEmpty()) {
     Stem = Id.IsEmpty() ? FString(TEXT("AssetHiveAsset")) : Id;
   }
+  if (Profile.bTemp && !Stem.EndsWith(TEXT("_Temp"), ESearchCase::IgnoreCase)) {
+    Stem += TEXT("_Temp");
+  }
   return Profile.TypePrefix.IsEmpty()
              ? FString::Printf(TEXT("Env_%s"), *Stem)
              : FString::Printf(TEXT("Env_%s_%s"), *Profile.TypePrefix, *Stem);
+}
+
+// 只在重导时匹配旧版的 Prop / Dest 缩写和 Temp 前缀。
+static FString LegacyEnvironmentStem(FEnvironmentAssetProfile Profile,
+                                     const FString &Name, const FString &Id,
+                                     const FString &Folder) {
+  if (Profile.TypePrefix == TEXT("Props")) Profile.TypePrefix = TEXT("Prop");
+  if (Profile.TypePrefix == TEXT("Destructible")) Profile.TypePrefix = TEXT("Dest");
+  if (Profile.bTemp) {
+    Profile.TypePrefix = Profile.TypePrefix.IsEmpty() ? FString(TEXT("Temp"))
+                                                      : TEXT("Temp_") + Profile.TypePrefix;
+    Profile.bTemp = false;
+  }
+  return BuildEnvironmentObjectStem(Profile, Name, Id, Folder);
+}
+
+// 仅在指定资产的直接目录查找已有包，不递归扫描项目。
+static bool HasEnvironmentExport(const FString &Folder, const FString &Stem) {
+  FString Disk;
+  if (!FPackageName::TryConvertLongPackageNameToFilename(Folder, Disk)) return false;
+  for (const TCHAR *Sub : {TEXT("Mesh"), TEXT("Meshes"), TEXT("Material"), TEXT("MI"), TEXT("Tex"), TEXT("")}) {
+    TArray<FString> Files;
+    IFileManager::Get().FindFiles(Files, *(Disk / Sub / TEXT("*.uasset")), true, false);
+    for (const FString &File : Files) {
+      if (Stem.IsEmpty()) return true;
+      for (const TCHAR *Prefix : {TEXT("SM_"), TEXT("MI_"), TEXT("T_")}) {
+        const FString Base = Prefix + Stem;
+        if (File.StartsWith(Base + TEXT("_")) || File.Equals(Base + TEXT(".uasset"), ESearchCase::IgnoreCase)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Both plant branches use standard tags first. Do not infer a subtype from free-text search tags.
+static FPlantAssetProfile ResolveJobPlantProfile(const TArray<FString>& Tags, const FString& Category,
+                                                const FString& WindMode) {
+  TArray<FString> ProfileTags = Tags;
+  if (HasMicroPlantTag({Category})) ProfileTags.AddUnique(TEXT("Micro"));
+  const FString WindSubtype = ThirdPartyWindSubtype(WindMode);
+  if (Category.TrimStartAndEnd().IsEmpty() && !WindSubtype.IsEmpty() &&
+      !HasAssetTag(Tags, TEXT("Tree")) && !HasAssetTag(Tags, TEXT("HeroFoliage")) &&
+      !HasAssetTag(Tags, TEXT("Bush")) && !HasAssetTag(Tags, TEXT("Shrub")) &&
+      !HasAssetTag(Tags, TEXT("Grass"))) {
+    ProfileTags.Add(WindSubtype);
+  }
+  return ResolvePlantAssetProfile(ProfileTags, Category);
+}
+
+static FString ResolveNaniteFoliageFolder(const TSharedPtr<FJsonObject>& Asset, const FString& Root,
+                                           FString& Error) {
+  Error.Reset();
+  FString Name, Category, Subfolder, Source;
+  Asset->TryGetStringField(TEXT("assetFolderName"), Name);
+  Asset->TryGetStringField(TEXT("plantCategory"), Category);
+  Asset->TryGetStringField(TEXT("zionSubfolder"), Subfolder);
+  Asset->TryGetStringField(TEXT("source"), Source);
+  Name = MakeSafeObjectName(Name.TrimStartAndEnd());
+  if (Name.IsEmpty() || Name.Contains(TEXT("/")) || Name.Contains(TEXT("\\"))) {
+    Error = TEXT("Nanite Foliage 缺少有效的资产目录名");
+    return FString();
+  }
+  TArray<FString> Tags, ProfileTags, Standard;
+  CollectAssetTags(Asset, Tags);
+  CollectEnvironmentProfileTags(Asset, Tags, ProfileTags);
+  Asset->TryGetStringArrayField(TEXT("standardAssetTags"), Standard);
+  const auto Profile = ResolveJobPlantProfile(ProfileTags, Category, ThirdPartyWindMode(Asset));
+  if (Profile.SubtypeFolder == TEXT("Micro") || HasAssetTag(Tags, TEXT("Temp"))) {
+    Error = TEXT("微观植被和临时资产请使用静态网格分支导出");
+    return FString();
+  }
+  const bool bZion = HasZionTaggedAsset(Asset);
+  Tags.Add(Source);
+  const FString SafeSub = SanitizeZionSubfolder(Subfolder);
+  FString Folder = ResolveThirdPartyCategoryFolder(Root / Profile.SubtypeFolder, IsThirdPartyAsset(Tags), bZion, false);
+  if (bZion && !SafeSub.IsEmpty()) Folder /= SafeSub;
+  Folder /= Name;
+
+  // Earlier jobs used only the standard tags and omitted ThirdParty. Prefer an existing NF export.
+  const FString Legacy = Root / ResolvePlantAssetProfile(Standard).SubtypeFolder / SafeSub / Name;
+  if (Legacy != Folder && !HasEnvironmentExport(Folder / TEXT("NaniteFoliage"), FString()) &&
+      HasEnvironmentExport(Legacy / TEXT("NaniteFoliage"), FString())) {
+    return Legacy;
+  }
+  return Folder;
 }
 
 static FString BuildEnvironmentAssetMaterialName(
@@ -2355,6 +2421,45 @@ static FString To3DTextureSlotSuffix(const FString &SlotName) {
   return ToSlotSuffix(SlotName).ToUpper();
 }
 
+static int32 EnvironmentTextureLimit(const FEnvironmentAssetProfile &Profile, const FString &Slot) {
+  if (Slot == TEXT("albedo") || Slot == TEXT("normal"))
+    return !Profile.bTemp && Profile.bHighResPreset ? 4096 : 2048;
+  return Profile.bHighResPreset ? 2048 : 1024;
+}
+
+// Keep a previously published package, including an older name without a size segment.
+static FString ZionTextureName(const FString& Folder, const FString& Original,
+                               const FString& Slot, const FEnvironmentAssetProfile& Profile,
+                               const FString& Requested, const FString& File = FString()) {
+  int32 Split;
+  if (!Original.FindLastChar(TEXT('_'), Split) || !Original.StartsWith(TEXT("T_Env_")) ||
+      FPackageName::DoesPackageExist(Folder / Original)) return Original;
+  const FString Stem = Original.Left(Split);
+  if (Stem.EndsWith(TEXT("_1K")) || Stem.EndsWith(TEXT("_2K")) || Stem.EndsWith(TEXT("_4K"))) return Original;
+  const FString Suffix = Slot == TEXT("albedo") ? TEXT("_D") : Original.Mid(Split);
+  if (Suffix != Original.Mid(Split) && FPackageName::DoesPackageExist(Folder / (Stem + Suffix)))
+    return Stem + Suffix;
+  int32 Size = Requested == TEXT("4K") ? 4096 : Requested == TEXT("1K") ? 1024 : 2048;
+  // Desktop output is TGA. A 4K request may still be backed by a smaller original.
+  if (FPaths::GetExtension(File).Equals(TEXT("tga"), ESearchCase::IgnoreCase)) {
+    TUniquePtr<FArchive> Reader(IFileManager::Get().CreateFileReader(*File, FILEREAD_Silent));
+    if (Reader && Reader->TotalSize() >= 18) {
+      uint8 Header[18] = {};
+      Reader->Serialize(Header, sizeof(Header));
+      const int32 Edge = FMath::Max(Header[12] | (Header[13] << 8), Header[14] | (Header[15] << 8));
+      if (Edge > 0 && !Reader->IsError()) Size = Edge;
+    }
+  }
+  Size = FMath::Min(Size, EnvironmentTextureLimit(Profile, Slot));
+  const FString Preferred = Stem + (Size > 2048 ? TEXT("_4K") : Size > 1024 ? TEXT("_2K") : TEXT("_1K")) + Suffix;
+  if (FPackageName::DoesPackageExist(Folder / Preferred)) return Preferred;
+  for (const TCHAR* Tier : {TEXT("_1K"), TEXT("_2K"), TEXT("_4K")}) {
+    const FString Existing = Stem + Tier + Suffix;
+    if (Existing != Preferred && FPackageName::DoesPackageExist(Folder / Existing)) return Existing;
+  }
+  return Preferred;
+}
+
 static void Apply3DAssetTexturePreset(UTexture *Texture,
                                       const FString &SlotName,
                                       const FEnvironmentAssetProfile &Profile,
@@ -2366,10 +2471,7 @@ static void Apply3DAssetTexturePreset(UTexture *Texture,
   const int32 ActualMax = Texture2D
                               ? FMath::Max(Texture2D->GetSizeX(), Texture2D->GetSizeY())
                               : 0;
-  const int32 PrimaryLimit = Profile.bHighResPreset ? 4096 : 2048;
-  const int32 SecondaryLimit = Profile.bHighResPreset ? 2048 : 1024;
-  const bool bPrimary = SlotName == TEXT("albedo") || SlotName == TEXT("normal");
-  int32 DesiredLimit = bPrimary ? PrimaryLimit : SecondaryLimit;
+  int32 DesiredLimit = EnvironmentTextureLimit(Profile, SlotName);
   if (ActualMax > 0) {
     DesiredLimit = FMath::Min(DesiredLimit, ActualMax);
   }
@@ -2431,9 +2533,9 @@ static float GetSourceMeshMaxDimensionCm(const FMeshDescription &Mesh) {
   return static_cast<float>(FMath::Max3(Size.X, Size.Y, Size.Z));
 }
 
-// Dressing 面数规格（2026-10-28 修订）：单边 ≥5 m 用大件预算（默认 55 万），否则 30 万。
-static int32 ResolveScanSourceTriangleBudget(float MaxDimensionCm) {
-  return MaxDimensionCm >= UAssetHiveSettings::GetAsset3DLargeSizeThresholdCm()
+// 陈设只有三个维度都大于阈值才按大件处理。
+static int32 ResolveScanSourceTriangleBudget(const FVector &SizeCm) {
+  return SizeCm.GetMin() > UAssetHiveSettings::GetAsset3DLargeSizeThresholdCm()
              ? UAssetHiveSettings::GetAsset3DLargeMaxLOD0Triangles()
              : UAssetHiveSettings::GetAsset3DMaxLOD0Triangles();
 }
@@ -2455,10 +2557,11 @@ static bool ApplyNaniteTriangleBudget(UStaticMesh *StaticMesh,
   if (SourceTriangles <= 0) {
     return false;
   }
-  const float MaxDimensionCm = GetSourceMeshMaxDimensionCm(*SourceMesh);
+  const FVector SizeCm = SourceMesh->ComputeBoundingBox().GetSize();
+  const float MaxDimensionCm = static_cast<float>(SizeCm.GetMax());
   const int32 TriangleBudget = BudgetOverride > 0
                                    ? BudgetOverride
-                                   : ResolveScanSourceTriangleBudget(MaxDimensionCm);
+                                   : ResolveScanSourceTriangleBudget(SizeCm);
   if (TriangleBudget <= 0) {
     return false;
   }
@@ -2499,8 +2602,9 @@ static bool ClampNaniteDressingBudget(UStaticMesh *StaticMesh,
   if (SourceTriangles <= 0) {
     return false;
   }
-  const float MaxDimensionCm = GetSourceMeshMaxDimensionCm(*SourceMesh);
-  const int32 TriangleBudget = ResolveScanSourceTriangleBudget(MaxDimensionCm);
+  const FVector SizeCm = SourceMesh->ComputeBoundingBox().GetSize();
+  const float MaxDimensionCm = static_cast<float>(SizeCm.GetMax());
+  const int32 TriangleBudget = ResolveScanSourceTriangleBudget(SizeCm);
   if (TriangleBudget <= 0) {
     return false;
   }
@@ -2562,18 +2666,10 @@ static bool ApplyPlantNaniteTriangleBudget(UStaticMesh *StaticMesh,
   return true;
 }
 
-// _OPAQUE 裁切变体的面数档：裁切网格用几何表达遮罩本来免费提供的外轮廓，
-// 面数需求跟轮廓长度走，与被裁切（masked）变体的表面预算不是同一个量。
-// 实测（Beech Fern 4096² 遮罩）：不透明区 4.47M 纹素、轮廓 46.6 万纹素，
-// 若只给 masked 档的 1 万面，轮廓步长约 21 纹素，叶缘必然是台阶状；
-// 反过来生成侧按 20 万面产出而保留百分比只有 5% 时，绝大部分几何存进资产却不参与渲染
-// （实测 keepPercentTriangles 0.05002：20 万面只渲染 10,692 面，18 MB FBX / 12 MB uasset）。
-// 因此裁切档必须写进子类档案，并与生成侧的面数上限取同一个数。
-// 未设裁切档的子类（Tree / Micro / Hero）沿用 masked 档；未分类植被两边都不分档。
-static int32 ResolveOpaquePlantTriangleBudget(const FPlantAssetProfile &Profile) {
-  return Profile.MaxLOD0TrianglesOpaque > 0
-             ? Profile.MaxLOD0TrianglesOpaque
-             : Profile.MaxLOD0Triangles;
+// 普通植被的裁切预算只能收紧静态网格上限。NF 骨骼网格走独立的导入流程。
+static int32 ResolveOpaquePlantTriangleBudget(const FPlantAssetProfile &Profile, int32 Requested = 0) {
+  if (Requested <= 0) return Profile.MaxLOD0Triangles;
+  return Profile.MaxLOD0Triangles > 0 ? FMath::Min(Requested, Profile.MaxLOD0Triangles) : Requested;
 }
 
 static bool FbxHasSmoothingGroupLayer(const FString &SourceFile) {
@@ -7648,6 +7744,15 @@ static UTexture2D *CreatePackedORMTexture(
 enum class EPlantTextureKind { Diffuse, Normal, ORM, OpacityMasked,
                                 SubsurfaceColor };
 
+static int32 PlantTextureLimit(const FPlantAssetProfile &Profile, EPlantTextureKind Kind,
+                               const FString &Slot, const FString &Role) {
+  if (Profile.SubtypeFolder != TEXT("HeroFoliage")) return Profile.TextureMaxSize;
+  const bool bTrunk = !NormalizeZionTreeSlotSuffix(Slot).IsEmpty() ||
+                      !NormalizeZionTreeSlotSuffix(Role).IsEmpty();
+  const bool bDetail = Kind == EPlantTextureKind::Diffuse || Kind == EPlantTextureKind::Normal;
+  return bTrunk && bDetail ? Profile.TextureMaxSize : 2048;
+}
+
 // 植被纹理预设：Tree / Bush / Grass 1024-2048、HeroFoliage 1024-4096、
 // Micro 1024 且不使用 VT；VT 分档（>= 2048 开）。
 static void ApplyPlantTexturePreset(UTexture2D *Texture,
@@ -7990,7 +8095,7 @@ static FString ResolveSurfaceResolution(const TSharedPtr<FJsonObject>& Asset,
 		Job->TryGetStringField(TEXT("resolution"), Resolution);
 	}
 	Resolution = Resolution.TrimStartAndEnd().ToUpper();
-	return Resolution == TEXT("1K") || Resolution == TEXT("4K") ? Resolution : TEXT("2K");
+	return Resolution == TEXT("2K") || Resolution == TEXT("4K") ? Resolution : TEXT("1K");
 }
 
 static bool IsSurface3DMaterial(const TSharedPtr<FJsonObject>& Asset) {
@@ -8952,14 +9057,9 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
     AssetObject->TryGetStringField(TEXT("plantAssetType"), PlantAssetType);
     if (PlantAssetType == TEXT("naniteFoliage")) {
       if (AssetType != TEXT("3dplant")) { GAssetHiveImportFailed = true; FailureMessage = TEXT("Nanite Foliage 仅适用于 3D Plants"); continue; }
-      FString Name, Subfolder;
-      AssetObject->TryGetStringField(TEXT("assetFolderName"), Name);
-      AssetObject->TryGetStringField(TEXT("zionSubfolder"), Subfolder);
-      TArray<FString> PlantTags;
-      AssetObject->TryGetStringArrayField(TEXT("standardAssetTags"), PlantTags);
-      const FPlantAssetProfile Profile = ResolvePlantAssetProfile(PlantTags);
-      const FString Folder = FString(UAssetHiveSettings::EnvironmentImportRootPath) / TEXT("Vegetation")
-          / Profile.SubtypeFolder / SanitizeZionSubfolder(Subfolder) / MakeSafeObjectName(Name);
+      const FString Folder = ResolveNaniteFoliageFolder(
+          AssetObject, FString(UAssetHiveSettings::EnvironmentImportRootPath) / TEXT("Vegetation"), FailureMessage);
+      if (Folder.IsEmpty()) { GAssetHiveImportFailed = true; continue; }
       const auto Result = ZionAssetHiveNaniteImport::Run(AssetObject.ToSharedRef(), Folder);
       if (Result->TryGetStringField(TEXT("error"), FailureMessage) && !FailureMessage.IsEmpty()) GAssetHiveImportFailed = true;
       else if (OutImportedFolders) OutImportedFolders->AddUnique(Folder);
@@ -9070,7 +9170,8 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
       // Props → Props、Destructible → Destructible），保持这份映射
       // 只有一处权威定义；非 Zion 资产仍由导出侧给出分类。
       // 用户选定的二级目录走独立的 zionSubfolder 字段，在下面单独拼接。
-      if (bIsAtlas || CategoryFolder.TrimStartAndEnd().IsEmpty()) {
+      if (bIsAtlas || CategoryFolder.TrimStartAndEnd().IsEmpty() ||
+          (EnvironmentProfile.FolderName == TEXT("Kit") && CategoryFolder.Equals(TEXT("Kits"), ESearchCase::IgnoreCase))) {
         CategoryFolder = EnvironmentProfile.FolderName;
       }
       // 迁移期兜底：第三方资产若来自不带标准标签的老 job / 老库，导出侧仍会给出按类型
@@ -9092,20 +9193,16 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
       FString SyntheticWindMode;
       if (bThirdPartyProfile) {
         SyntheticWindMode = ThirdPartyWindMode(AssetObject);
-        if (!HasMicroPlantTag(ProfileTags)) {
-          const FString Subtype = ThirdPartyWindSubtype(SyntheticWindMode);
-          ProfileTags = {Subtype.IsEmpty() ? FString(TEXT("Grass")) : Subtype};
-        }
       } else {
         AssetObject->TryGetStringField(TEXT("plantSyntheticWind"), SyntheticWindMode);
       }
       // Search tags are free text; keep only provenance from them when a standard tag list exists.
       if (HasAssetTag(AssetStandardTags, TEXT("Megascans"))) ProfileTags.AddUnique(TEXT("Megascans"));
-      PlantProfile = ResolvePlantAssetProfile(ProfileTags, PlantCategory);
+      PlantProfile = ResolveJobPlantProfile(ProfileTags, PlantCategory, SyntheticWindMode);
       if (bNaniteMasked) PlantProfile.bNanite = true;
       // 显式 FBX LOD 模式使用常规 LOD 渲染，确保远端能切换到独立的 Billboard。
       // st9 保留原导入策略；历史未声明模式的载荷也不改变 Nanite 默认值。
-      if (!bNaniteMasked && PlantExportMode.Equals(TEXT("lod"), ESearchCase::IgnoreCase) &&
+      if (PlantProfile.SubtypeFolder != TEXT("Micro") && !bNaniteMasked && PlantExportMode.Equals(TEXT("lod"), ESearchCase::IgnoreCase) &&
           AssetHasFbxPlantModels(AssetObject)) {
         PlantProfile.bNanite = false;
       }
@@ -9181,8 +9278,7 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
     // Zion 资产判定（2026-10-29 定稿）：
     //   - **显式 Zion**（zionTags 非空）→ 落 <分类>/<zionSubfolder>/，按 Zion 约定导出；
     //   - **Temp**（带 Temp 标记）是 Zion 的**变体**：导出规格跟随 Zion（无 _<id> 后缀、
-    //     Material/Tex/Mesh 子目录、命名从文件夹名派生），但目录进**自身分类下的 Temp**：
-    //     Props/Temp、Kit/Temp、MEGA/Temp、Destructible/Temp、Objects/Temp。
+    //     Material/Tex/Mesh 子目录），在本分类下使用 Temp_ 开头的资产目录。
     // 两者都不追加 ThirdParty 层（Temp 也不叠第三方层）。
     const bool bExplicitZionAsset = !bIsAtlas && HasZionTaggedAsset(AssetObject);
     const bool bMicroPlant = AssetType == TEXT("3dplant") && PlantProfile.SubtypeFolder == TEXT("Micro");
@@ -9194,6 +9290,7 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
              *ZionPlantParentMaterialPath);
     }
     const bool bTempAsset = !bIsAtlas && HasAssetTag(AssetStandardTags, TEXT("Temp"));
+    if (bTempAsset) PlantProfile.bNanite = false;
     const bool bIsZionAsset = bExplicitZionAsset || bTempAsset;
     const bool bThirdPartyPlant = AssetType == TEXT("3dplant") && !bIsZionAsset;
     if (bThirdPartyPlant && !bHasLibraryId) {
@@ -9267,7 +9364,7 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
     // Temp 标记（临时/草稿资产）在文件夹名上再加一层前缀，便于整批识别与清理。
     // Temp 优先于 Zion：两者共存时仍保留 Zion 的"无 ID 后缀 / 去 Env_ 前缀"规则，
     // 只额外叠加 Temp_ 前缀。
-    if (EnvironmentProfile.bTemp && !SafeAssetFolderName.IsEmpty() &&
+    if (bTempAsset && !SafeAssetFolderName.IsEmpty() &&
         !SafeAssetFolderName.StartsWith(TEXT("Temp_"), ESearchCase::IgnoreCase)) {
       SafeAssetFolderName = TEXT("Temp_") + SafeAssetFolderName;
     }
@@ -9275,7 +9372,7 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
         AssetType == TEXT("3dplant") && bIsZionAsset
             ? SafeAssetFolderName
             : FString::Printf(TEXT("%s_%s"), *SafeAssetName, *SafeAssetId);
-    const FString PlantObjectIdentifier = (bZionPlant ? SafeAssetFolderName : SafeAssetId).TrimStartAndEnd();
+    FString PlantObjectIdentifier = (bZionPlant ? SafeAssetFolderName : SafeAssetId).TrimStartAndEnd();
     const bool bFbxPlantModels = AssetType == TEXT("3dplant") && AssetHasFbxPlantModels(AssetObject);
     const bool bOpaquePlantSet = bFbxPlantModels && IsOpaquePlantModelSet(AssetObject);
     // 第三方的两种表示放在同一 Name_ID 资产目录下。
@@ -9284,7 +9381,7 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
     // 对象名词干直接复用资产文件夹名：Zion 的"去 Env_ / 不带 ID"与 Temp 的
     // "Temp_ 前缀"只在文件夹名这一处计算，SM_/T_/MI_ 与文件夹因此天然一致，
     // 不会出现 ID 重复或 "__"。
-    const FString EnvironmentStem =
+    FString EnvironmentStem =
         bUsesObjectMaterial ? BuildEnvironmentObjectStem(EnvironmentProfile, AssetName,
                                                 AssetId, SafeAssetFolderName)
                    : FString();
@@ -9300,32 +9397,56 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
       }
     }
     FString ZionCategoryFolder = SafeCategoryFolder;
-    // Zion 二级目录：显式 Zion 先落 <分类>/<zionSubfolder>，
-    // Temp 变体再在其后追加 Temp 层，组合结果为 <分类>/<zionSubfolder>/Temp/…；
-    // 普通 Temp 资产则是 <分类>/Temp（Kit/Temp、Props/Temp、MEGA/Temp、Destructible/Temp）。
+    // 新导出不插入 Temp 层。下方仅在重导已存在的旧包时检查原目录。
     if (bExplicitZionAsset && !ZionSubfolder.IsEmpty()) {
       ZionCategoryFolder = ZionCategoryFolder.IsEmpty()
                                ? ZionSubfolder
                                : ZionCategoryFolder / ZionSubfolder;
     }
-    const bool bTempCategory = bTempAsset;
-    if (bTempCategory) {
-      ZionCategoryFolder =
-          ResolveTempCategoryFolder(ZionCategoryFolder, true, false);
-    }
-    // 第三方目录（2026-10-27）：在原本导出路径的末尾追加一层 ThirdParty ——
-    // 3D Assets → Objects/ThirdParty；3D Plants → Vegetation/<子类>/ThirdParty。
     ZionCategoryFolder = ResolveThirdPartyCategoryFolder(
-        ZionCategoryFolder, bThirdPartyFolder, bIsZionAsset,
-        EnvironmentProfile.bTemp);
-    FString AssetFolder =
-        ZionCategoryFolder.IsEmpty()
-            ? AssetDestinationPath / PlantFolderName
-            : AssetDestinationPath / ZionCategoryFolder / PlantFolderName;
-	if (bIsSurface) {
-		if (bSurface3DMaterial) AssetFolder /= TEXT("3DAssets");
-		AssetFolder /= SurfaceResolution;
-	}
+        ZionCategoryFolder, bThirdPartyFolder, bIsZionAsset, bTempAsset);
+    const auto FolderFor = [&](const FString &Category) {
+      FString Path = AssetDestinationPath / Category / PlantFolderName;
+      if (bIsSurface) {
+        if (bSurface3DMaterial) Path /= TEXT("3DAssets");
+        Path /= SurfaceResolution;
+      }
+      return Path;
+    };
+    FString AssetFolder = FolderFor(ZionCategoryFolder);
+    const bool bNature = bIs3DAsset && SafeCategoryFolder.Equals(TEXT("Nature"), ESearchCase::IgnoreCase);
+    const bool bKit = bIs3DAsset && SafeCategoryFolder.Equals(TEXT("Kit"), ESearchCase::IgnoreCase);
+    if ((bTempAsset || bNature || bKit) && !HasEnvironmentExport(AssetFolder, FString())) {
+      TArray<FString> Previous;
+      if (bTempAsset) Previous.Add(ResolveTempCategoryFolder(ZionCategoryFolder, true, false));
+      if (bNature || bKit) {
+        FString OldCategory = bNature ? TEXT("Objects") : TEXT("Kits");
+        if (bExplicitZionAsset && !ZionSubfolder.IsEmpty()) OldCategory /= ZionSubfolder;
+        Previous.Add(ResolveTempCategoryFolder(OldCategory, bTempAsset, false));
+      }
+      for (const FString &Candidate : Previous) {
+        const FString Old = FolderFor(Candidate);
+        const bool bMatchingExport = bUsesObjectMaterial
+            ? HasEnvironmentExport(Old, LegacyEnvironmentStem(EnvironmentProfile, AssetName, AssetId, SafeAssetFolderName)) ||
+              HasEnvironmentExport(Old, EnvironmentStem)
+            : HasEnvironmentExport(Old, FString());
+        if (bMatchingExport) {
+          AssetFolder = Old;
+          break;
+        }
+      }
+    }
+    if (bUsesObjectMaterial) {
+      const FString Legacy = LegacyEnvironmentStem(EnvironmentProfile, AssetName, AssetId, SafeAssetFolderName);
+      if (Legacy != EnvironmentStem && HasEnvironmentExport(AssetFolder, Legacy) &&
+          !HasEnvironmentExport(AssetFolder, EnvironmentStem)) {
+        EnvironmentStem = Legacy;
+      }
+    }
+    if (bTempAsset && bZionPlant && AssetFolder == FolderFor(ZionCategoryFolder)) {
+      PlantObjectIdentifier.RemoveFromStart(TEXT("Temp_"), ESearchCase::IgnoreCase);
+      if (!PlantObjectIdentifier.EndsWith(TEXT("_Temp"))) PlantObjectIdentifier += TEXT("_Temp");
+    }
     // 产物子目录（2026-10-27 修订）：Surface / Decal 的材质实例与纹理默认都直接放在资产
     // 文件夹下，不再分 MI / Tex 子目录；带 Zion 标签的 Surface / Decal 例外（job 字段
     // materialFolders），仍按 MI / Tex 分目录。植被仍按 MI / Tex / Meshes 分目录，
@@ -9813,7 +9934,7 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
         // outputs before letting anything write to the destination.
         Model.StageFolder = Staging.GetFolder() / FString::FromInt(++ModelIndex);
         ImportStaticMeshAsset(AssetToolsModule, Model.File, Model.StageFolder, Model.Name,
-                              bIs3DAsset || PlantProfile.bNanite, &Model.Staged);
+                              !bTempAsset && (bIs3DAsset || PlantProfile.bNanite), &Model.Staged);
         if (Model.Staged.IsEmpty()) {
           GAssetHiveImportFailed = true;
           FailureMessage = TEXT("模型导入失败：") + Model.File;
@@ -9984,7 +10105,7 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
       if (Meshes.IsEmpty()) {
         if (bSkippedNewMeshes) continue;
         ImportStaticMeshAsset(AssetToolsModule, Model.File, MeshFolder, Model.Name,
-                              bIsModelAsset && !bIs3DAsset ? PlantProfile.bNanite : true, &Meshes);
+                              !bTempAsset && (!bIsModelAsset || bIs3DAsset || PlantProfile.bNanite), &Meshes);
       }
       if (Meshes.IsEmpty()) {
         GAssetHiveImportFailed = true;
@@ -10332,6 +10453,10 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
 		if (bIsSurface) {
 			ImportedTextureName = WithSurfaceResolutionSuffix(ImportedTextureName, SurfaceResolution);
 		}
+        if (bUsesZionFolders) {
+          ImportedTextureName = ZionTextureName(ImportTextureFolder, ImportedTextureName, SlotName,
+              EnvironmentProfile, SourceTextureResolutionByPath.FindRef(SourceKey), SourceFile);
+        }
         UTexture* ExistingTexture = nullptr;
         if (Dependencies.Reuse(ImportTextureFolder, ImportedTextureName, ExistingTexture)) {
           if (ExistingTexture) TextureBySlotByGroup.FindOrAdd(GroupId).Add(SlotName, ExistingTexture);
@@ -10719,14 +10844,19 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
                 GroupIds.Num() > 1
                     ? FString::Printf(TEXT("_G%03d"), GroupId)
                     : FString();
-            const FString ORMAssetName = bNamedZion3D
+            FString ORMAssetName = bNamedZion3D
                 ? FString::Printf(TEXT("T_%s_ORM"), *NamedOutputStem(GroupId))
                 : FString::Printf(
                 TEXT("T_%s_%s%s_ORM"), *EnvironmentStem,
                 *PrimaryModelVariantKey, *ORMGroup);
-            if (!Dependencies.Reuse(GroupAssetFolder, ORMAssetName, ORMTexture)) {
+            FString ORMFolder = GroupAssetFolder;
+            if (bUsesZionFolders && !FPackageName::DoesPackageExist(ORMFolder / ORMAssetName)) {
+              ORMFolder /= TEXT("Tex");
+              ORMAssetName = ZionTextureName(ORMFolder, ORMAssetName, TEXT("orm"), EnvironmentProfile, TEXT("2K"));
+            }
+            if (!Dependencies.Reuse(ORMFolder, ORMAssetName, ORMTexture)) {
               ORMTexture = CreatePackedORMTexture(
-                  GroupAssetFolder, ORMAssetName, AOTexture, RoughnessTexture, MetallicTexture,
+                  ORMFolder, ORMAssetName, AOTexture, RoughnessTexture, MetallicTexture,
                   Cast<UTexture2D>(TextureBySlot.FindRef(TEXT("albedo"))),
                   Cast<UTexture2D>(TextureBySlot.FindRef(TEXT("normal"))));
             }
@@ -10793,7 +10923,10 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
             const FString Name = FString::Printf(TEXT("T_%s_%s"), *TextureStem, Suffix);
             UTexture2D* Existing = nullptr;
             if (Dependencies.Reuse(GroupTextureFolder, Name, Existing)) return Existing;
-            return CreatePlantTextureAsset(GroupTextureFolder, Name, FImageUtils::ImportFileAsTexture2D(File), Kind, PlantProfile, bUseVT);
+            FPlantAssetProfile TextureProfile = PlantProfile;
+            TextureProfile.TextureMaxSize = PlantTextureLimit(
+                PlantProfile, Kind, NamedMaterialNames.FindRef(GroupId), MaterialRole);
+            return CreatePlantTextureAsset(GroupTextureFolder, Name, FImageUtils::ImportFileAsTexture2D(File), Kind, TextureProfile, bUseVT);
           };
 
           // md §5.2：植被贴图按 Diffuse（albedo 代用，D）/ Normal（N）/
@@ -10816,8 +10949,10 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
                   ImportPlantSource(TEXT("metalness")), DiffuseTexture, NormalTexture);
               if (ORMTexture) {
                 ORMTexture->PreEditChange(nullptr);
-                ApplyPlantTexturePreset(ORMTexture, EPlantTextureKind::ORM,
-                                        PlantProfile, bUseVT);
+                FPlantAssetProfile PackedProfile = PlantProfile;
+                PackedProfile.TextureMaxSize = PlantTextureLimit(
+                    PlantProfile, EPlantTextureKind::ORM, FString(), MaterialRole);
+                ApplyPlantTexturePreset(ORMTexture, EPlantTextureKind::ORM, PackedProfile, bUseVT);
                 ORMTexture->PostEditChange();
                 ORMTexture->MarkPackageDirty();
                 ForceTextureDataReady(ORMTexture);
@@ -11146,7 +11281,12 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
       //   第一轮：分类固定档（Props 15 万 / Kits、MEGA、Destructible 10 万）；
       //   第二轮：Dressing 绝对兜底 —— 无论第一轮结果如何，3D 资产都要再走一遍
       //           Dressing 上限检查（≥5m 55 万、否则 30 万），只降不升。
-      if (bWriteMesh && bIs3DAsset) {
+      if (bWriteMesh && bIsModelAsset) {
+        for (int32 Index = 0; Index < StaticMesh->GetNumSourceModels(); ++Index) {
+          StaticMesh->GetSourceModel(Index).BuildSettings.bGenerateLightmapUVs = false;
+        }
+      }
+      if (bWriteMesh && bIs3DAsset && !bTempAsset) {
         FString TriangleBudgetSummary;
         if (bScanSourceAsset || FixedTriangleBudget > 0) {
           ApplyNaniteTriangleBudget(StaticMesh, TriangleBudgetSummary,
@@ -11156,33 +11296,17 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
         ClampNaniteDressingBudget(StaticMesh, DressingClampSummary);
       }
       if (bWriteMesh && AssetType == TEXT("3dplant")) {
-        // 3D Plants（md §5.2）：Nanite 按子类开关（Micro 不使用），面数按子类
-        // 规范压到上限内，并保留面积。裁切变体改用裁切档：它的面数需求由轮廓
-        // 精度决定，与 masked 变体的表面预算不是同一个量。
-        const int32 PlantTriangleBudget =
-            bOpaqueMesh
-                ? (OpaqueFaceBudgetOverride > 0
-                       ? OpaqueFaceBudgetOverride
-                       : ResolveOpaquePlantTriangleBudget(PlantProfile))
-                : PlantProfile.MaxLOD0Triangles;
+        const int32 PlantTriangleBudget = bOpaqueMesh
+            ? ResolveOpaquePlantTriangleBudget(PlantProfile, OpaqueFaceBudgetOverride)
+            : PlantProfile.MaxLOD0Triangles;
         if (PlantProfile.bNanite && PlantTriangleBudget > 0) {
           FString PlantBudgetSummary;
           ApplyPlantNaniteTriangleBudget(StaticMesh, PlantTriangleBudget,
                                          PlantBudgetSummary);
-        } else if (PlantTriangleBudget > 0) {
-          // Micro 不使用 Nanite：面数只能提示，无法靠保留百分比自动收敛。
-          const FMeshDescription *BudgetMesh = StaticMesh->GetMeshDescription(0);
-          const int32 PlantTriangles =
-              BudgetMesh ? BudgetMesh->Triangles().Num() : 0;
-          if (PlantTriangles > PlantTriangleBudget) {
-            UE_LOG(LogTemp, Warning,
-                   TEXT("AssetHive import: %s 面数 %d 超出植被规范 %d（Micro 不使用 Nanite，未自动收敛）"),
-                   *StaticMesh->GetName(), PlantTriangles, PlantTriangleBudget);
-          }
         }
         FMeshNaniteSettings *NaniteSettings =
             GetMutableNaniteSettings(StaticMesh);
-        NaniteSettings->bEnabled = PlantProfile.bNanite || bMeshNaniteMasked;
+        NaniteSettings->bEnabled = !bTempAsset && (PlantProfile.bNanite || bMeshNaniteMasked);
         NaniteSettings->ShapePreservation =
             ENaniteShapePreservation::PreserveArea;
         // 原生或合成风动 UV 可能承载编码数据，需要避免 UV 插值和半精度量化。
@@ -11196,7 +11320,7 @@ int32 UAssetHiveImportCommandlet::ImportJob(const TSharedPtr<FJsonObject>& Root,
           }
         }
       } else if (bWriteMesh) {
-        GetMutableNaniteSettings(StaticMesh)->bEnabled = true;
+        GetMutableNaniteSettings(StaticMesh)->bEnabled = !bTempAsset;
       }
       if (ReimportTarget) {
         TSet<int32> BillboardLods = GetSharedOnlyPlantLods(GetZionWindObject(LayerSources, *MeshVariantKey));
@@ -11732,6 +11856,16 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetHive3DTextureVTPresetTest,
     "AssetHive.Import.ThreeDTextureVTPreset",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FAssetHive3DTextureVTPresetTest::RunTest(const FString &Parameters) {
+  const FString Folder = TEXT("/Game/__AssetHiveTesting/Tex");
+  TestEqual(TEXT("New prop albedo follows the capped size and type"),
+            ZionTextureName(Folder, TEXT("T_Env_Props_Box_01_AL"), TEXT("albedo"),
+                            ResolveEnvironmentAssetProfile({TEXT("Props")}), TEXT("4K")),
+            FString(TEXT("T_Env_Props_Box_01_2K_D")));
+  const auto LargeKit = ResolveEnvironmentAssetProfile({TEXT("Kit"), TEXT("MEGA")});
+  TestEqual(TEXT("Large kit normal max"), EnvironmentTextureLimit(LargeKit, TEXT("normal")), 4096);
+  TestEqual(TEXT("Large kit mask max"), EnvironmentTextureLimit(LargeKit, TEXT("mask")), 2048);
+  TestEqual(TEXT("Temp max"), EnvironmentTextureLimit(
+      ResolveEnvironmentAssetProfile({TEXT("Dressing"), TEXT("Temp")}), TEXT("albedo")), 2048);
   const TArray<TPair<int32, bool>> Cases = {{512, false}, {1024, true}, {2048, true}};
   for (const auto &Case : Cases) {
     UTexture2D *Texture = UTexture2D::CreateTransient(Case.Key, Case.Key, PF_B8G8R8A8);
@@ -11998,7 +12132,8 @@ bool FAssetHiveSurfaceResolutionTest::RunTest(const FString&) {
 	Job->SetArrayField(TEXT("assets"), {MakeShared<FJsonValueObject>(Asset)});
 	TestEqual(TEXT("兼容旧 job 的 4K 档位"), ResolveSurfaceResolution(Asset, Job), FString(TEXT("4K")));
 	Job->SetStringField(TEXT("resolution"), TEXT("8k"));
-	TestEqual(TEXT("未支持档位回退为 2K"), ResolveSurfaceResolution(Asset, Job), FString(TEXT("2K")));
+    TestEqual(TEXT("未支持档位回退为 1K"), ResolveSurfaceResolution(Asset, Job), FString(TEXT("1K")));
+    TestEqual(TEXT("无档位时默认 1K"), ResolveSurfaceResolution(Asset, MakeShared<FJsonObject>()), FString(TEXT("1K")));
 	TestEqual(TEXT("2K/4K 共用 VT 父材质"), GetSurfaceParentPath(TEXT("4K")), GetSurfaceParentPath(TEXT("2K")));
 	TestEqual(TEXT("VT 默认父材质"), UAssetHiveSettings::GetDefaultSurfaceParentMaterialPath(),
 		FString(TEXT("/Game/MaterialLibrary/Environment/MI_Tiling/MI_Env_Tiling_VT_Simple.MI_Env_Tiling_VT_Simple")));
@@ -12190,6 +12325,28 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetHiveAssetIdNamingTest,
     "AssetHive.Import.AssetIdNaming",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FAssetHiveAssetIdNamingTest::RunTest(const FString &Parameters) {
+  {
+    const auto Plant = MakeShared<FJsonObject>();
+    Plant->SetStringField(TEXT("assetFolderName"), TEXT("Fern_1234567"));
+    Plant->SetArrayField(TEXT("standardAssetTags"), {MakeShared<FJsonValueString>(TEXT("ThirdParty"))});
+    Plant->SetStringField(TEXT("plantCategory"), TEXT("Shrub"));
+    Plant->SetStringField(TEXT("plantSyntheticWind"), TEXT("grass"));
+    FString Error;
+    const FString Root = TEXT("/Game/__AssetHiveTesting/Vegetation");
+    const auto Resolve = [&]() { return ResolveNaniteFoliageFolder(Plant, Root, Error); };
+    TestEqual(TEXT("NF uses category before wind"), Resolve(), Root / TEXT("Bush/ThirdParty/Fern_1234567"));
+    Plant->SetStringField(TEXT("plantCategory"), TEXT(""));
+    Plant->SetStringField(TEXT("plantSyntheticWind"), TEXT("tree"));
+    TestEqual(TEXT("NF uses wind to fill missing category"), Resolve(), Root / TEXT("Tree/ThirdParty/Fern_1234567"));
+    Plant->SetArrayField(TEXT("standardAssetTags"), {MakeShared<FJsonValueString>(TEXT("Grass"))});
+    Plant->SetArrayField(TEXT("zionTags"), {MakeShared<FJsonValueString>(TEXT("Zion"))});
+    Plant->SetStringField(TEXT("zionSubfolder"), TEXT("ZG"));
+    TestEqual(TEXT("Zion standard subtype and region"), Resolve(), Root / TEXT("Grass/ZG/Fern_1234567"));
+    Plant->SetArrayField(TEXT("standardAssetTags"), {MakeShared<FJsonValueString>(TEXT("MicroFoliage"))});
+    TestTrue(TEXT("Micro cannot use NF"), Resolve().IsEmpty() && !Error.IsEmpty());
+    Plant->SetArrayField(TEXT("standardAssetTags"), {MakeShared<FJsonValueString>(TEXT("Temp")), MakeShared<FJsonValueString>(TEXT("Tree"))});
+    TestTrue(TEXT("Temp cannot use NF"), Resolve().IsEmpty() && !Error.IsEmpty());
+  }
   TestEqual(TEXT("Bridge VAR1 becomes 01"), NormalizeModelVariantKey(TEXT("VAR1")), FString(TEXT("01")));
   TestEqual(TEXT("A cut variant preserves the two-digit source number"), NormalizeModelVariantKey(TEXT("VAR1_OPAQUE")), FString(TEXT("01OPAQUE")));
   TestEqual(TEXT("Bridge Variation_12 becomes 12"), NormalizeModelVariantKey(TEXT("Variation_12")), FString(TEXT("12")));
@@ -12203,12 +12360,12 @@ bool FAssetHiveAssetIdNamingTest::RunTest(const FString &Parameters) {
         TEXT("abc123"));
   };
 
-  TestEqual(TEXT("Props keeps legacy naming"),
+  TestEqual(TEXT("Props uses standard naming"),
             BuildStemForTag(TEXT("Props")),
-            FString(TEXT("Env_Prop_WoodenBox_abc123")));
-  TestEqual(TEXT("Destructible keeps legacy naming"),
+            FString(TEXT("Env_Props_WoodenBox_abc123")));
+  TestEqual(TEXT("Destructible uses standard naming"),
             BuildStemForTag(TEXT("Destructible")),
-            FString(TEXT("Env_Dest_WoodenBox_abc123")));
+            FString(TEXT("Env_Destructible_WoodenBox_abc123")));
   TestEqual(TEXT("Kits keeps legacy naming"),
             BuildStemForTag(TEXT("Kits")),
             FString(TEXT("Env_Kit_WoodenBox_abc123")));
@@ -12386,8 +12543,6 @@ bool FAssetHiveAssetIdNamingTest::RunTest(const FString &Parameters) {
               ResolveEnvironmentAssetProfile(MakeTags(TEXT("MEGA"))).FolderName,
               FString(TEXT("Objects")));
 
-    // Temp + Props（2026-10-29 定稿）：Temp 是 Zion 变体 —— 分类仍按 Props，
-    // 导出规格跟随 Zion（无 _<ID>、命名从文件夹名派生），目录进 Props/Temp。
     TArray<FString> TempPropsTags;
     TempPropsTags.Add(TEXT("Props"));
     TempPropsTags.Add(TEXT("Temp"));
@@ -12397,7 +12552,10 @@ bool FAssetHiveAssetIdNamingTest::RunTest(const FString &Parameters) {
               FString(TEXT("Props")));
     TestEqual(TEXT("Temp + Props 分类目录为 Props"),
               TempPropsProfile.FolderName, FString(TEXT("Props")));
-    TestEqual(TEXT("Temp + Props 落 Props/Temp"),
+    TestEqual(TEXT("临时件后缀在序号前"), BuildEnvironmentObjectStem(TempPropsProfile, TEXT("Box"), TEXT("id"), TEXT("Temp_Box")), FString(TEXT("Env_Props_Box_Temp")));
+    TestEqual(TEXT("旧临时件名称可重导"), LegacyEnvironmentStem(TempPropsProfile, TEXT("Box"), TEXT("id"), TEXT("Temp_Box")), FString(TEXT("Env_Temp_Prop_Box")));
+    TestEqual(TEXT("自然陈设"), ResolveEnvironmentAssetProfile(MakeTags(TEXT("Nature"))).FolderName, FString(TEXT("Nature")));
+    TestEqual(TEXT("定位旧 Props/Temp"),
               ResolveTempCategoryFolder(TEXT("Props"), TempPropsProfile.bTemp,
                                         false),
               FString(TEXT("Props/Temp")));
@@ -12804,6 +12962,9 @@ bool FAssetHiveAssetIdNamingTest::RunTest(const FString &Parameters) {
            HeroProfile.bTrunkCollision);
   TestEqual(TEXT("Hero foliage texture size"), HeroProfile.TextureMaxSize,
             4096);
+  TestEqual(TEXT("Hero trunk normal"), PlantTextureLimit(HeroProfile, EPlantTextureKind::Normal, TEXT("Oak_Trunk"), TEXT("")), 4096);
+  TestEqual(TEXT("Hero leaf diffuse"), PlantTextureLimit(HeroProfile, EPlantTextureKind::Diffuse, TEXT("Oak_Leaf"), TEXT("")), 2048);
+  TestEqual(TEXT("Hero trunk packed"), PlantTextureLimit(HeroProfile, EPlantTextureKind::ORM, TEXT("Oak_Trunk"), TEXT("")), 2048);
 
   const FPlantAssetProfile MicroProfile =
       ResolvePlantAssetProfile({FString(TEXT("Micro")), FString(TEXT("Grass"))}, TEXT("Shrub"));
@@ -12812,8 +12973,8 @@ bool FAssetHiveAssetIdNamingTest::RunTest(const FString &Parameters) {
   TestEqual(TEXT("Plant micro folder"), MicroProfile.SubtypeFolder,
             FString(TEXT("Micro")));
   TestEqual(TEXT("Plant micro triangle budget"), MicroProfile.MaxLOD0Triangles,
-            500);
-  TestFalse(TEXT("Plant micro disables Nanite"), MicroProfile.bNanite);
+            5000);
+  TestTrue(TEXT("Plant micro uses static Nanite"), MicroProfile.bNanite);
   TestEqual(TEXT("Plant micro texture size"), MicroProfile.TextureMaxSize,
             1024);
   TestFalse(TEXT("Plant micro disables virtual textures"),
@@ -13396,7 +13557,7 @@ bool FAssetHiveMeshTriangleBudgetTest::RunTest(const FString &Parameters) {
     for (int32 Y = 0; Y <= Grid; ++Y) {
       for (int32 X = 0; X <= Grid; ++X) {
         const FVertexID Vertex = Description.CreateVertex();
-        Positions[Vertex] = FVector3f(X * Step, Y * Step, 0.0f);
+        Positions[Vertex] = FVector3f(X * Step, Y * Step, X * Step);
         TArray<FVertexInstanceID> &Corners = Instances[Y * (Grid + 1) + X];
         for (int32 Corner = 0; Corner < 2; ++Corner) {
           const FVertexInstanceID Instance =
@@ -13565,14 +13726,13 @@ bool FAssetHiveMeshTriangleBudgetTest::RunTest(const FString &Parameters) {
                GetMutableNaniteSettings(ClampMesh)->KeepPercentTriangles, 0.01f));
 
   // 5 m 分档边界（2026-10-28）：≥ 阈值用大件预算，略低于阈值用常规预算。
-  TestEqual(TEXT("Threshold boundary uses the large budget"),
-            ResolveScanSourceTriangleBudget(
-                UAssetHiveSettings::GetAsset3DLargeSizeThresholdCm()),
-            UAssetHiveSettings::GetAsset3DLargeMaxLOD0Triangles());
-  TestEqual(TEXT("Just below the threshold uses the standard budget"),
-            ResolveScanSourceTriangleBudget(
-                UAssetHiveSettings::GetAsset3DLargeSizeThresholdCm() - 0.1f),
+  const double Limit = UAssetHiveSettings::GetAsset3DLargeSizeThresholdCm();
+  TestEqual(TEXT("Exact threshold stays standard"), ResolveScanSourceTriangleBudget(FVector(Limit)),
             UAssetHiveSettings::GetAsset3DMaxLOD0Triangles());
+  TestEqual(TEXT("A long wall is not large in all dimensions"), ResolveScanSourceTriangleBudget(FVector(900, 10, 900)),
+            UAssetHiveSettings::GetAsset3DMaxLOD0Triangles());
+  TestEqual(TEXT("All axes exceed the threshold"), ResolveScanSourceTriangleBudget(FVector(Limit + 1)),
+            UAssetHiveSettings::GetAsset3DLargeMaxLOD0Triangles());
 
   Settings->Asset3DMaxLOD0Triangles = SavedMaxTriangles;
   Settings->Asset3DLargeMaxLOD0Triangles = SavedLargeTriangles;
@@ -13584,48 +13744,18 @@ bool FAssetHiveMeshTriangleBudgetTest::RunTest(const FString &Parameters) {
   return true;
 }
 
-// _OPAQUE 裁切档（2026-10-14）：裁切网格用几何表达遮罩本来免费提供的外轮廓，
-// 面数需求由轮廓精度决定，与 masked 档不是同一个量，因此单独成档。
-// 这里锁定各子类的裁切档数值，以及"未设裁切档的子类沿用 masked 档、未分类植被不分档"
-// 两条契约。回归意义在于——若裁切变体退回 masked 档，Nanite 保留百分比会掉到 5%
-// （20 万面只渲染 1 万），表现是"文件很大但精度很低"，且不报任何错。
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetHivePlantOpaqueBudgetTest,
     "AssetHive.Plants.OpaqueTriangleBudget",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FAssetHivePlantOpaqueBudgetTest::RunTest(const FString &Parameters) {
   const FPlantAssetProfile GrassProfile =
       ResolvePlantAssetProfile({FString(TEXT("Grass"))});
-  TestEqual(TEXT("Grass cutout tier"), GrassProfile.MaxLOD0TrianglesOpaque, 150000);
-  TestEqual(TEXT("Grass cutout budget resolves to its own tier"),
-            ResolveOpaquePlantTriangleBudget(GrassProfile), 150000);
-
-  const FPlantAssetProfile BushProfile =
-      ResolvePlantAssetProfile({FString(TEXT("Bush"))});
-  TestEqual(TEXT("Bush cutout tier"), BushProfile.MaxLOD0TrianglesOpaque, 300000);
-  TestEqual(TEXT("Bush cutout budget resolves to its own tier"),
-            ResolveOpaquePlantTriangleBudget(BushProfile), 300000);
-
-  // 灌木类别（Megascans 的 Shrub 词）与 Bush tag 同档。
-  const FPlantAssetProfile ShrubProfile = ResolvePlantAssetProfile(
-      {FString(TEXT("Megascans"))}, FString(TEXT("Shrub")));
-  TestEqual(TEXT("Shrub category shares the Bush cutout tier"),
-            ShrubProfile.MaxLOD0TrianglesOpaque, 300000);
-
-  // Megascans 无细分 tag 时落 Grass 档（Fern 等），裁切档同样生效。
-  const FPlantAssetProfile CategoryProfile = ResolvePlantAssetProfile(
-      {FString(TEXT("Megascans"))}, FString(TEXT("Fern")));
-  TestEqual(TEXT("Megascans fallback uses the Grass cutout tier"),
-            CategoryProfile.MaxLOD0TrianglesOpaque, 150000);
-  TestEqual(TEXT("Megascans fallback cutout budget resolves"),
-            ResolveOpaquePlantTriangleBudget(CategoryProfile), 150000);
-
-  // 未设裁切档的子类沿用 masked 档，不额外放宽。
-  const FPlantAssetProfile TreeProfile =
-      ResolvePlantAssetProfile({FString(TEXT("Tree"))});
-  TestEqual(TEXT("Tree has no dedicated cutout tier"),
-            TreeProfile.MaxLOD0TrianglesOpaque, 0);
-  TestEqual(TEXT("Tree cutout budget inherits the masked tier"),
-            ResolveOpaquePlantTriangleBudget(TreeProfile), 100000);
+  TestEqual(TEXT("Grass static mesh"), ResolveOpaquePlantTriangleBudget(GrassProfile, 150000), 10000);
+  TestEqual(TEXT("Smaller requested limit"), ResolveOpaquePlantTriangleBudget(GrassProfile, 6000), 6000);
+  TestEqual(TEXT("Bush static mesh"), ResolveOpaquePlantTriangleBudget(ResolvePlantAssetProfile({FString(TEXT("Bush"))}), 300000), 35000);
+  TestEqual(TEXT("Shrub category uses Bush"), ResolveOpaquePlantTriangleBudget(ResolvePlantAssetProfile({FString(TEXT("Megascans"))}, TEXT("Shrub"))), 35000);
+  TestEqual(TEXT("Scanned grass"), ResolveOpaquePlantTriangleBudget(ResolvePlantAssetProfile({FString(TEXT("Megascans"))}, TEXT("Fern"))), 20000);
+  TestEqual(TEXT("Tree static mesh"), ResolveOpaquePlantTriangleBudget(ResolvePlantAssetProfile({FString(TEXT("Tree"))})), 100000);
 
   // 未分类植被（无库分类的 st9）：两边都不分档，保持不干预面数。
   const FPlantAssetProfile UnclassifiedProfile = ResolvePlantAssetProfile({});

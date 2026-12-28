@@ -69,10 +69,10 @@ public:
     UPROPERTY(EditAnywhere, config, Category="2. 3D Assets|Mesh", meta=(DisplayName="Dressing / ThirdParty Max LOD0 Triangles", ToolTip="Dressing mesh spec triangle budget. Dressing assets and third-party 3D assets (ThirdParty / Megascans / PBRMAX) are decimated on import so the stored LOD0 source geometry stays inside this limit. Default: 300000"))
     int32 Asset3DMaxLOD0Triangles = 300000;
 
-    UPROPERTY(EditAnywhere, config, Category="2. 3D Assets|Mesh", meta=(DisplayName="Dressing / ThirdParty Large Asset Max LOD0 Triangles", ToolTip="Triangle budget used when the asset is at or above the large asset size threshold on any axis. Default: 550000"))
+    UPROPERTY(EditAnywhere, config, Category="2. 3D Assets|Mesh", meta=(DisplayName="Dressing / ThirdParty Large Asset Max LOD0 Triangles", ToolTip="Triangle budget used when the asset is strictly above the large asset size threshold on every axis. Default: 550000"))
     int32 Asset3DLargeMaxLOD0Triangles = 550000;
 
-    UPROPERTY(EditAnywhere, config, Category="2. 3D Assets|Mesh", meta=(DisplayName="Large Asset Size Threshold (cm)", ToolTip="Assets whose largest bounding box axis is at or above this size use the large asset triangle budget. Default: 500 (5 m)"))
+    UPROPERTY(EditAnywhere, config, Category="2. 3D Assets|Mesh", meta=(DisplayName="Large Asset Size Threshold (cm)", ToolTip="Assets whose smallest bounding box axis exceeds this size use the large asset triangle budget. Default: 500 (5 m)"))
     float Asset3DLargeSizeThresholdCm = 500.0f;
 
     UPROPERTY(EditAnywhere, config, Category="2. 3D Assets|Mesh", meta=(DisplayName="Props Max LOD0 Triangles", ToolTip="Props 3D assets use a fixed triangle budget on import, independent of size. Default: 150000"))
