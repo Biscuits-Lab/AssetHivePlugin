@@ -645,6 +645,86 @@ def validate_whole_plant_ao(manifest):
             raise ValueError(f"{group.get('name', '')} 的 WholePlantAO 必须使用 UV 索引 2 和 R 通道")
 
 
+NF_LIMITS = {
+    "grass": (300, 150000),
+    "bush": (500, 500000),
+    "tree": (1000, 4500000),
+    "herofoliage": (1750, 7500000),
+}
+
+
+def budget_kind(asset, folder):
+    category = re.search(r"/Vegetation/([^/]+)/", folder, re.I)
+    for tag in [*(asset.get("standardAssetTags") or []), asset.get("plantCategory"), category[1] if category else ""]:
+        key = str(tag).strip().casefold()
+        if key == "shrub":
+            return "bush"
+        if key in NF_LIMITS:
+            return key
+    return None
+
+
+def source_counts(stage):
+    """Count the composed plant once, expanding each placement, not its prototype definition."""
+    from collections import Counter
+    from pxr import Usd, UsdGeom, UsdSkel
+
+    prototypes = set()
+    for prim in stage.Traverse():
+        if prim.IsA(UsdGeom.PointInstancer):
+            prototypes.update(UsdGeom.PointInstancer(prim).GetPrototypesRel().GetForwardedTargets())
+    cache, visiting = {}, set()
+    max_joints = 0
+
+    def count(prim):
+        nonlocal max_joints
+        if not prim:
+            raise ValueError("NF 缺少 Assembly 原型")
+        path = prim.GetPath()
+        if path in cache:
+            return cache[path]
+        if path in visiting:
+            raise ValueError(f"NF 原型循环引用 {path}")
+        visiting.add(path)
+        total = 0
+        if prim.IsInstance():
+            total = count(prim.GetPrototype())
+        else:
+            if prim.IsA(UsdSkel.Skeleton):
+                max_joints = max(max_joints, len(UsdSkel.Skeleton(prim).GetJointsAttr().Get() or []))
+            elif prim.IsA(UsdGeom.Mesh):
+                mesh = UsdGeom.Mesh(prim)
+                # Every polygon with n corners contributes n - 2 triangles.
+                total = len(mesh.GetFaceVertexIndicesAttr().Get() or []) - 2 * len(mesh.GetFaceVertexCountsAttr().Get() or [])
+            elif prim.IsA(UsdGeom.PointInstancer):
+                inst = UsdGeom.PointInstancer(prim)
+                refs = inst.GetPrototypesRel().GetForwardedTargets()
+                indices = inst.GetProtoIndicesAttr().Get() or []
+                mask = inst.ComputeMaskAtTime(Usd.TimeCode.Default())
+                counts = Counter(i for j, i in enumerate(indices) if not mask or mask[j])
+                for index, repeats in counts.items():
+                    if index < 0 or index >= len(refs):
+                        raise ValueError(f"NF 原型索引越界 {path} [{index}]")
+                    total += repeats * count(stage.GetPrimAtPath(refs[index]))
+            total += sum(count(child) for child in prim.GetChildren() if child.GetPath() not in prototypes)
+        visiting.remove(path)
+        cache[path] = total
+        return total
+
+    return count(stage.GetDefaultPrim()), max_joints
+
+
+def validate_nf_budget(variant, kind):
+    from pxr import Usd
+    bone_limit, face_limit = NF_LIMITS[kind]
+    wind = json.loads(Path(variant["windFile"]).read_text(encoding="utf-8-sig"))
+    faces, joints = source_counts(Usd.Stage.Open(variant["file"]))
+    bones = max(joints, len(wind["Joints"]))
+    if bones > bone_limit or faces > face_limit:
+        raise ValueError(f"{variant['name']} ({kind}) 超过 NF 预算，含根骨 {bones}/{bone_limit} 根，"
+                         f"含 Assembly 实例 {faces}/{face_limit} 个三角面")
+
+
 def run_job(job):
     import unreal
     if not hasattr(unreal, "ZionAssetHiveFoliageLibrary"):
@@ -659,12 +739,15 @@ def run_job(job):
         raise ValueError("Nanite Foliage 清单无效")
     validate_whole_plant_ao(manifest)
     targets = overwrite_targets(asset.get("meshOverwritePolicy", "all"))
+    kind = budget_kind(asset, folder)
     for v in manifest["variants"]:
         for file in (v["file"], v["windFile"]):
             if not Path(file).is_file():
                 raise ValueError(f"源文件不存在：{file}")
         if uses_collision_proxy(asset, v):
             validate_collision_proxy(v)
+        if kind and ("mesh" in targets or not unreal.EditorAssetLibrary.does_asset_exist(variant_paths(folder, v)[2])):
+            validate_nf_budget(v, kind)
     migrate_legacy_names(asset, folder)
     missing = [v for v in manifest["variants"] if not unreal.EditorAssetLibrary.does_asset_exist(variant_paths(folder, v)[2])]
     force_groups = {m["key"] for v in missing for m in v["materials"]}
