@@ -588,21 +588,44 @@ def write_registry(records):
     os.replace(path + '.tmp', path)
 
 
+def identity_candidates(registry, wanted):
+    # The native tag index includes all saved matches, including duplicates.
+    # Also look at unsaved packages, which have no on-disk tag yet.
+    query = getattr(getattr(unreal, 'AssetHiveModelCatalogLibrary', None), 'query_character_status_assets', None)
+    dirty = getattr(getattr(unreal, 'EditorLoadingAndSavingUtils', None), 'get_dirty_content_packages', None)
+    if query and dirty:
+        snapshot = json.loads(query(list(wanted), []))
+        if snapshot.get('error'):
+            raise RuntimeError(snapshot['error'])
+        for row in snapshot['assets']:
+            if row['key'] in wanted and row['path'].startswith('/Game/'):
+                yield row['key'], load(row['path'])
+        def pending():
+            for package in dirty() or []:
+                name = package.get_path_name()
+                if name.startswith('/Game/'):
+                    yield from registry.get_assets_by_package_name(name) or []
+        candidates = pending()
+    else:
+        candidates = registry.get_assets_by_path('/Game', recursive=True)
+    for data in candidates:
+        key = str(data.get_tag_value(KEY) or '')
+        if key in wanted and not data.is_redirector():
+            yield key, data.get_asset()
+
+
 def owned_objects(keys):
     """Read registry identity tags; only load matches, including moved/duplicated objects."""
     result = {key: [] for key in keys}
     if not keys:
         return result
     registry = unreal.AssetRegistryHelpers.get_asset_registry()
-    for data in registry.get_assets_by_path('/Game', recursive=True):
-        key = str(data.get_tag_value(KEY) or '')
-        if key in result and not data.is_redirector():
-            obj = data.get_asset()
-            # Registry tags may lag a move/delete/ownership change. Only live
-            # objects with the requested identity count, once per UE package.
-            if obj and str(EAL.get_metadata_tag(obj, KEY) or '') == key:
-                if not any(same_ue_package(object_path(obj), object_path(other)) for other in result[key]):
-                    result[key].append(obj)
+    for key, obj in identity_candidates(registry, result):
+        # Registry tags may lag a move/delete/ownership change. Only live
+        # objects with the requested identity count, once per UE package.
+        if obj and str(EAL.get_metadata_tag(obj, KEY) or '') == key:
+            if not any(same_ue_package(object_path(obj), object_path(other)) for other in result[key]):
+                result[key].append(obj)
     return result
 
 
@@ -3156,6 +3179,9 @@ def asset_query_issue():
     levels = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
     if levels and levels.is_in_play_in_editor():
         return 'UE 正在播放或模拟。请先停止播放或模拟，再点“重新检查”。无需重传 FBX。'
+    helpers = getattr(unreal, 'AssetRegistryHelpers', None)
+    if helpers and helpers.get_asset_registry().is_loading_assets():
+        return 'UE 正在加载资源列表，请等工程加载完成后重新检查。未修改资产或关联。'
     if not EAL.does_asset_exist('/Engine/EngineMaterials/DefaultMaterial'):
         return 'UE 暂时无法查询资源，连引擎默认材质也无法读取。请停止播放或模拟，等工程加载完成后重新检查。未修改资产或关联。'
     return ''
