@@ -1670,7 +1670,7 @@ static FPlantAssetProfile ResolvePlantAssetProfile(
   FPlantAssetProfile Profile;
   if (HasMicroPlantTag(Tags)) {
     Profile.SubtypeFolder = TEXT("Micro");
-    Profile.MaxLOD0Triangles = 5000;
+    Profile.MaxLOD0Triangles = 10000;
     Profile.bHandleCollision = true;
     Profile.bNanite = true;
     Profile.TextureMaxSize = 1024;
@@ -2630,7 +2630,7 @@ static bool ClampNaniteDressingBudget(UStaticMesh *StaticMesh,
 }
 
 // 3D Plants 面数规范（md §5.2）：Tree 100k / Bush 35k / Grass 10k /
-// HeroFoliage 200k / Micro 0.5k。超出时用 Nanite 保留百分比压到规范内。
+// HeroFoliage 200k / Micro 10k。超出时用 Nanite 保留百分比压到规范内。
 static bool ApplyPlantNaniteTriangleBudget(UStaticMesh *StaticMesh,
                                            int32 TriangleBudget,
                                            FString &OutSummary) {
@@ -12973,7 +12973,10 @@ bool FAssetHiveAssetIdNamingTest::RunTest(const FString &Parameters) {
   TestEqual(TEXT("Plant micro folder"), MicroProfile.SubtypeFolder,
             FString(TEXT("Micro")));
   TestEqual(TEXT("Plant micro triangle budget"), MicroProfile.MaxLOD0Triangles,
-            5000);
+            10000);
+  TestEqual(TEXT("Micro opaque default"), ResolveOpaquePlantTriangleBudget(MicroProfile), 10000);
+  TestEqual(TEXT("Micro opaque upper limit"), ResolveOpaquePlantTriangleBudget(MicroProfile, 15000), 10000);
+  TestEqual(TEXT("Micro opaque lower request"), ResolveOpaquePlantTriangleBudget(MicroProfile, 8000), 8000);
   TestTrue(TEXT("Plant micro uses static Nanite"), MicroProfile.bNanite);
   TestEqual(TEXT("Plant micro texture size"), MicroProfile.TextureMaxSize,
             1024);
