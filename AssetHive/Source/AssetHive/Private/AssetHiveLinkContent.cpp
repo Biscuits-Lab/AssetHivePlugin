@@ -22,6 +22,7 @@
 #include "Factories/FbxImportUI.h"
 #include "Factories/FbxStaticMeshImportData.h"
 #include "Factories/FbxSkeletalMeshImportData.h"
+#include "Factories/FbxTextureImportData.h"
 #include "AssetCompilingManager.h"
 #include "UObject/Package.h"
 #include "AssetRegistry/AssetRegistryModule.h"
@@ -101,6 +102,8 @@ UObject* UAssetHiveModelCatalogLibrary::ParseLinkMeshSource(UObject* ReferenceMo
         if (auto* Data = Cast<UFbxSkeletalMeshImportData>(Skeletal->GetAssetImportData()))
             Options->SkeletalMeshImportData = DuplicateObject<UFbxSkeletalMeshImportData>(Data, Options);
         Options->SkeletalMeshImportData->bImportMorphTargets = true;
+        // 临时网格仅解析原始槽位，禁止对 /Temp 虚拟包触发磁盘材质扫描。
+        Options->TextureImportData->MaterialSearchLocation = EMaterialSearchLocation::DoNotSearch;
         Options->SkeletalMeshImportData->bUpdateSkeletonReferencePose = false;
         Options->SkeletalMeshImportData->bUseT0AsRefPose = false;
         // A private copy prevents the importer adding bones to the real rig.

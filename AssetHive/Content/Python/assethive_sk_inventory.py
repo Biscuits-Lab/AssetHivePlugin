@@ -91,10 +91,20 @@ def inspect_targets(job, api):
     return {'entries': rows}
 
 
-def legacy_cloth_state(obj, library):
-    """Legacy ClothingAssetCommon is embedded in the mesh, with no CA source."""
+def preserved_cloth_state(obj, library):
+    """仅复用当前 SK 的有效绑定，不从磁盘重导外部 CA 或 PHYS。"""
     report = read_mesh(obj, library)
     refs = report['bindings']
+    wrappers = obj.get_editor_property('mesh_clothing_assets')
+    if not refs or len(refs) != len(wrappers):
+        raise RuntimeError('布料对象和分区引用不一致。')
+    for wrapper, ref in zip(wrappers, refs):
+        kind = wrapper.get_class().get_name()
+        if kind == 'ClothingAssetCommon' and not ref.get('ca'):
+            continue
+        if kind == 'ChaosClothAssetSKMClothingAsset' and ref.get('ca') and ref.get('sim0'):
+            continue
+        raise RuntimeError('布料引用或模拟数据不完整，无法安全保留原绑定。')
     bound = []
     for level in report['levels']:
         for section in level['sections']:
@@ -102,35 +112,34 @@ def legacy_cloth_state(obj, library):
             total = section.get('totalMappings', 0)
             vertices = section.get('vertices', 0)
             if section.get('guid') or count or total:
-                # A vertex can have more than one influence.
+                # 同一个顶点可能有多个映射。
                 if (not section.get('guid') or section.get('clothLod', -1) < 0 or
                         not 0 < vertices <= count <= total or count % vertices):
-                    raise RuntimeError('内嵌布料分区映射不完整。')
+                    raise RuntimeError('布料分区映射不完整。')
                 bound.append([level['index'], section])
     guids = {ref['guid'] for ref in refs}
-    if (not refs or len(guids) != len(refs) or guids != {s['guid'] for _, s in bound}
-            or any(ref.get('ca') or not ref['binding'].startswith(report['path'] + ':') for ref in refs)):
-        raise RuntimeError('内嵌布料引用与分区不一致。')
+    if (len(guids) != len(refs) or guids != {s['guid'] for _, s in bound}
+            or any(not ref['binding'].startswith(report['path'] + ':') for ref in refs)):
+        raise RuntimeError('布料引用与分区不一致。')
     physics = obj.get_editor_property('physics_asset')
     return dict(bindings=refs, levels=len(report['levels']), sections=bound, skeleton=obj.get_editor_property('skeleton').get_path_name(),
                 physics=physics.get_path_name() if physics else '', sameLod=report.get('sameLod'))
 
 
-def verify_legacy_cloth(obj, library, before):
-    # UE restores embedded clothing during linked FBX reimport. A successful
-    # factory result alone does not guarantee it restored every LOD.
-    if legacy_cloth_state(obj, library) != before:
-        raise RuntimeError('重导后内嵌布料的分区、骨架或碰撞关联发生变化。')
+def verify_preserved_cloth(obj, library, before):
+    # FBX 工厂返回成功时仍可能缺失分区，必须在保存前复核所有已有绑定。
+    if preserved_cloth_state(obj, library) != before:
+        raise RuntimeError('重导后布料的分区、骨架或碰撞关联发生变化。')
 
 
-def restore_legacy_mesh(package, before, api):
-    """Only reload the package that was clean immediately before reimport."""
+def restore_clothed_mesh(package, before, api):
+    """只重载本次操作开始前没有未保存修改的目标模型包。"""
     path = package.get_path_name()
     utility = api.unreal.EditorLoadingAndSavingUtils
     restored, reason = utility.reload_packages([package], api.unreal.ReloadPackagesInteractionMode.ASSUME_POSITIVE)
     if not restored:
         raise RuntimeError(str(reason) or 'UE 无法重新加载模型。')
-    verify_legacy_cloth(api.EAL.load_asset(path), api.unreal.AssetHiveModelCatalogLibrary, before)
+    verify_preserved_cloth(api.EAL.load_asset(path), api.unreal.AssetHiveModelCatalogLibrary, before)
 
 
 def protect_reimport(obj, entry, row, prior, api, delivery=None):
@@ -145,22 +154,28 @@ def protect_reimport(obj, entry, row, prior, api, delivery=None):
         if obj.get_editor_property('mesh_clothing_assets'):
             raise RuntimeError('当前 SK 有布料引用，请更新插件并核对布料后再重导')
         return
-    # An embedded legacy asset has no CA or USD. Other reference types still
-    # take the fast guard. Empty references may hide orphan mappings.
+    # 仅更新模型时沿用 UE 的布料。显式交付布料源时仍走配套源文件检查。
     if not delivery or not delivery.get('pointSource'):
         try:
             references = obj.get_editor_property('mesh_clothing_assets')
         except Exception:
             references = None
         if references:
-            if not delivery and all(hasattr(ref, 'get_class') and ref.get_class().get_name() == 'ClothingAssetCommon'
+            supported = ('ClothingAssetCommon', 'ChaosClothAssetSKMClothingAsset')
+            if not delivery and all(hasattr(ref, 'get_class') and ref.get_class().get_name() in supported
                                     for ref in references):
                 if entry.get('skeletonParentChanges') or entry.get('skeletonAddedBones'):
-                    raise RuntimeError('骨架结构有变，请先核对原有内嵌布料与骨骼。')
+                    raise RuntimeError('骨架结构有变，请先核对原有布料与骨骼。')
                 if obj.get_outer() in api.unreal.EditorLoadingAndSavingUtils.get_dirty_content_packages():
                     raise RuntimeError('当前模型有未保存的修改，请先保存该模型再重导。')
-                state = legacy_cloth_state(obj, library)
-                row['legacyCloth'] = state
+                state = preserved_cloth_state(obj, library)
+                if any(ref.get('ca') for ref in state['bindings']):
+                    if not hasattr(library, 'reimport_character_skin_weights'):
+                        raise RuntimeError('请更新 UE 插件并重启编辑器，当前版本不支持保留外部 CA 更新权重。')
+                    if entry.get('skeletonPath') and not api.same_ue_package(entry['skeletonPath'], state['skeleton']):
+                        raise RuntimeError('所选骨架与原布料模型不一致，无法只更新权重。')
+                    row['message'] = '仅同步蒙皮权重，沿用已有外部 CA、分区映射和 PHYS。'
+                row['preservedCloth'] = state
                 return state
             raise RuntimeError('已保护现有布料引用，未重导模型。请在布料页补齐与新版 SK 匹配的同名标记 FBX 和配套 USD。')
     report = read_mesh(obj, library)
@@ -168,7 +183,7 @@ def protect_reimport(obj, entry, row, prior, api, delivery=None):
     bound = [s for s in sections if s.get('guid')]
     if report['bindings'] or bound or any(s.get('totalMappings') for s in sections):
         row['skInventory'] = report
-        # External CA wrappers still require a complete managed delivery.
+        # 没有可验证的布料对象时，不放行孤立映射。
         if (delivery and delivery.get('pointSource') and hasattr(library, 'process_character_cloth')
                 and delivery.get('sk', '').casefold() == entry.get('name', '').casefold() and report['bindings']):
             names = {os.path.splitext(f['name'])[0].casefold() for f in delivery['sources']}

@@ -52,9 +52,57 @@ class EmbeddedClothTests(unittest.TestCase):
         self.assertEqual(len(before['sections']), 6)
         self.assertEqual(before['physics'], '')
         self.assertEqual(before['bindings'][0]['phys'], '/Game/Phys.Phys')
-        self.assertEqual(json.loads(json.dumps(self.row))['legacyCloth'], before)
+        self.assertEqual(json.loads(json.dumps(self.row))['preservedCloth'], before)
         self.report['sourceMd5'] = 'new-fbx'
-        inventory.verify_legacy_cloth(self.mesh, self.library, before)
+        inventory.verify_preserved_cloth(self.mesh, self.library, before)
+
+    def external(self):
+        self.properties['mesh_clothing_assets'] = [
+            SimpleNamespace(get_class=lambda: SimpleNamespace(get_name=lambda: 'ChaosClothAssetSKMClothingAsset'))
+            for _ in range(2)]
+        self.report['bindings'] = [
+            dict(guid=name, binding=self.mesh.get_path_name() + ':' + name, ca='/Game/CA_' + name,
+                 phys='/Game/PHYS_' + name, sim0=True, sim1=True, sourceMd5='previous')
+            for name in ('Cape', 'Skirt')]
+        for level in self.report['levels']:
+            level['sections'] = [dict(index=i, vertices=100, guid=ref['guid'], clothLod=level['index'],
+                                      mappingCount=100, totalMappings=100)
+                                 for i, ref in enumerate(self.report['bindings'])] if level['index'] < 2 else []
+        self.library.reimport_character_skin_weights = lambda *_: ''
+        self.api.same_ue_package = module.same_ue_package
+
+    def test_external_ca_without_usd_snapshots_existing_lods_and_both_physics(self):
+        self.external()
+        before = self.protect(skeletonPath='/Game/Rig')
+        self.assertEqual([b['phys'] for b in before['bindings']], ['/Game/PHYS_Cape', '/Game/PHYS_Skirt'])
+        self.assertEqual([level for level, _ in before['sections']], [0, 0, 1, 1])
+        self.assertIn('权重', self.row['message'])
+        self.report['sourceMd5'] = 'changed'
+        inventory.verify_preserved_cloth(self.mesh, self.library, before)
+        for field, value in [('phys', ''), ('ca', '/Game/Other'), ('sim1', False), ('sourceMd5', 'changed')]:
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                self.report['bindings'] = deepcopy(before['bindings'])
+                self.report['bindings'][1][field] = value
+                inventory.verify_preserved_cloth(self.mesh, self.library, before)
+
+    def test_external_ca_cannot_fall_back_to_destructive_geometry_import(self):
+        self.external()
+        with self.assertRaisesRegex(RuntimeError, '骨架'):
+            self.protect(skeletonPath='/Game/Wrong')
+        del self.library.reimport_character_skin_weights
+        with self.assertRaisesRegex(RuntimeError, '更新 UE 插件'):
+            self.protect()
+        self.report['bindings'][0]['ca'] = ''
+        with self.assertRaisesRegex(RuntimeError, '不完整'):
+            self.protect()
+        self.assertNotIn('preservedCloth', self.row)
+
+    def test_partial_cloth_delivery_does_not_silently_switch_to_weights(self):
+        self.external()
+        with self.assertRaisesRegex(RuntimeError, '已保护'):
+            inventory.protect_reimport(self.mesh, {}, self.row, {}, self.api,
+                                       dict(sources=[dict(name='CA_Cape.usd')]))
+        self.assertNotIn('preservedCloth', self.row)
 
     def test_changed_binding_physics_or_single_lod_cannot_pass_verification(self):
         before = self.protect()
@@ -64,15 +112,15 @@ class EmbeddedClothTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(RuntimeError):
                 self.report = deepcopy(original)
                 self.report['levels'][4]['sections'][1].update(change)
-                inventory.verify_legacy_cloth(self.mesh, self.library, before)
+                inventory.verify_preserved_cloth(self.mesh, self.library, before)
         self.report = deepcopy(original)
         self.report['bindings'][0]['phys'] = ''
         with self.assertRaises(RuntimeError):
-            inventory.verify_legacy_cloth(self.mesh, self.library, before)
+            inventory.verify_preserved_cloth(self.mesh, self.library, before)
         self.report = original
         self.properties['physics_asset'] = SimpleNamespace(get_path_name=lambda: '/Game/Other.Other')
         with self.assertRaises(RuntimeError):
-            inventory.verify_legacy_cloth(self.mesh, self.library, before)
+            inventory.verify_preserved_cloth(self.mesh, self.library, before)
 
     def test_cannot_replace_dirty_mesh_or_change_rig_or_external_ca(self):
         self.dirty.append(self.package)
@@ -86,7 +134,7 @@ class EmbeddedClothTests(unittest.TestCase):
         self.report['bindings'][0]['ca'] = '/Game/CA.CA'
         with self.assertRaises(RuntimeError):
             self.protect()
-        self.assertNotIn('legacyCloth', self.row)
+        self.assertNotIn('preservedCloth', self.row)
 
     def test_restore_reloads_only_original_mesh_and_rechecks_bindings(self):
         before = self.protect()
@@ -95,14 +143,14 @@ class EmbeddedClothTests(unittest.TestCase):
             calls.append((packages, mode))
             return True, ''
         self.utility.reload_packages = reload
-        inventory.restore_legacy_mesh(self.package, before, self.api)
+        inventory.restore_clothed_mesh(self.package, before, self.api)
         self.assertEqual(calls, [([self.package], 1)])
         self.report['levels'].pop()
         with self.assertRaises(RuntimeError):
-            inventory.restore_legacy_mesh(self.package, before, self.api)
+            inventory.restore_clothed_mesh(self.package, before, self.api)
         self.utility.reload_packages = lambda *_: (False, 'reload error')
         with self.assertRaisesRegex(RuntimeError, 'reload error'):
-            inventory.restore_legacy_mesh(self.package, before, self.api)
+            inventory.restore_clothed_mesh(self.package, before, self.api)
 
 
 class SkInventoryTests(unittest.TestCase):

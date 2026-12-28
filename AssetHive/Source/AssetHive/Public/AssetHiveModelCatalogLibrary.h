@@ -19,6 +19,10 @@ public:
     UFUNCTION(BlueprintCallable, Category="AssetHive")
     static FString InspectCharacterSk(class USkeletalMesh* Model);
 
+    // 保留现有网格和布料源点标记，只接收相同拓扑、同骨架的 LOD0 权重。
+    UFUNCTION(BlueprintCallable, Category="AssetHive")
+    static FString ReimportCharacterSkinWeights(class USkeletalMesh* Model, const FString& SourcePath);
+
     UFUNCTION(BlueprintCallable, Category="AssetHive")
     static FString ProcessCharacterCloth(class USkeletalMesh* Model, const FString& RequestJson);
 
