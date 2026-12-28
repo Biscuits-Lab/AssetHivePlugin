@@ -45,9 +45,18 @@ def remap_entry(entry, rules, api=None):
 def run(job, api):
     eal = api.EAL
     rows = []
+    if hasattr(api, 'rescan_local_suit_files'):
+        api.rescan_local_suit_files([row['path'] for row in job.get('rows', []) if valid_path(row.get('path'))], configured=True)
     for row in job.get('rows', []):
         obj = api.load(row.get('path')) if valid_path(row.get('path')) else None
         valid = isinstance(obj, unreal.MaterialInterface)
+        if valid and row.get('id', '').startswith('Templates:'):
+            if row['id'] in ('Templates:suit', 'Templates:suitMasked'):
+                valid = isinstance(obj, unreal.MaterialInstanceConstant) and bool(api.MEL.get_material_instance_static_switch_parameter_value(obj, 'Use VT'))
+                if valid and row['id'] == 'Templates:suitMasked':
+                    valid = bool(api.MEL.get_material_instance_static_switch_parameter_value(obj, 'Use OpacityMasked'))
+            else:
+                valid = isinstance(obj, unreal.Material)
         rows.append({**row, 'valid': valid, 'resolvedPath': api.object_path(obj) if valid else '',
                      'message': '' if valid else '这里没有可用的材质，请选择已有材质或粘贴正确路径。'})
     result = {'publicMaterialsVersion': 1, 'rows': rows, 'entries': []}

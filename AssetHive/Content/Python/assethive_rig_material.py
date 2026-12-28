@@ -16,15 +16,17 @@ def validate(appearance):
             raise RuntimeError('FBX 基础材质参数读取失败：' + name)
 
 
-def parent(transparent):
+def parent(transparent, override=None):
     name = 'M_AssetHive_SK_Source' + ('_Transparent' if transparent else '')
-    path = ROOT + '/' + name
+    path = override or ROOT + '/' + name
     obj = unreal.load_asset(path)
     mel = unreal.MaterialEditingLibrary
     if obj:
         if not isinstance(obj, unreal.Material):
             raise RuntimeError('基础材质位置已被其他资源占用：' + path)
         return obj
+    if override:
+        raise RuntimeError('请在公共材质设置里核对 SK 基础母材质：' + path)
     obj = unreal.AssetToolsHelpers.get_asset_tools().create_asset(name, ROOT, unreal.Material, unreal.MaterialFactoryNew())
     if not obj:
         raise RuntimeError('无法创建 SK 基础母材质：' + path)
@@ -58,9 +60,9 @@ def values(obj):
             'roughness': round(mel.get_material_instance_scalar_parameter_value(obj, 'Roughness'), 6)}
 
 
-def apply(obj, destination, appearance):
+def apply(obj, destination, appearance, override=None):
     validate(appearance)
-    master = parent(appearance.get('opacity', 1) < 1)
+    master = parent(appearance.get('opacity', 1) < 1, override)
     if obj is None:
         directory, name = destination.rsplit('/', 1)
         obj = unreal.AssetToolsHelpers.get_asset_tools().create_asset(name, directory, unreal.MaterialInstanceConstant, unreal.MaterialInstanceConstantFactoryNew())

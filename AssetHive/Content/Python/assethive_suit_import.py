@@ -776,12 +776,31 @@ def normalize_item_parent(job):
                 config['parentPath'] = ITEM_TEMPLATE
 
 
+def template_source(entry):
+    return entry.get('templateSource') or entry.get('config', {}).get('parentPath', '')
+
+
+def apply_template_path(entry, paths):
+    if entry.get('kind') != 'material':
+        return
+    cfg = entry.get('config', {})
+    source = cfg.get('parentPath')
+    entry.pop('templateSource', None)
+    if not source or source not in paths:
+        return
+    target = paths[source]
+    if not isinstance(target, str) or not re.fullmatch(r'/Game/(?:\w+/)*\w+', target):
+        raise RuntimeError('请在公共材质设置里核对母材质路径。')
+    entry['templateSource'] = source
+    cfg['parentPath'] = target
+
+
 def item_parent(entry):
     config = entry.get('config', {})
     parent = load(config.get('parentPath', ''))
     expected = ITEM_MASKED_TEMPLATE if 'A' in entry.get('textures', {}) else ITEM_TEMPLATE
-    if config.get('parentPath', '').split('.')[0] != expected or not isinstance(parent, unreal.Material):
-        raise RuntimeError('Gameplay Item 母材质缺失或路径不正确：' + expected)
+    if template_source(entry).split('.')[0] != expected or not isinstance(parent, unreal.Material):
+        raise RuntimeError('Gameplay Item 母材质缺失或路径不正确：' + (config.get('parentPath') or expected))
     if 'A' in entry.get('textures', {}) and parent.get_editor_property('blend_mode') != unreal.BlendMode.BLEND_MASKED:
         raise RuntimeError('Gameplay Item 透贴母材质必须使用 Masked 模式')
     missing = set(entry.get('textures', {})) - set(material_parameters(parent, entry))
@@ -915,8 +934,8 @@ def weapon_parent(entry):
     path = entry.get('config', {}).get('parentPath', '')
     parent = load(path)
     expected = MONSTER_WEAPON_TEMPLATE if entry.get('config', {}).get('materialRole') == 'monsterWeapon' else WEAPON_TEMPLATE
-    if path.split('.')[0] != expected or not isinstance(parent, unreal.Material):
-        raise RuntimeError('武器母材质缺失：' + expected)
+    if template_source(entry).split('.')[0] != expected or not isinstance(parent, unreal.Material):
+        raise RuntimeError('武器母材质缺失：' + (path or expected))
     parameters = material_parameters(parent, entry)
     for channel in entry.get('textures', {}):
         if channel not in parameters:
@@ -934,8 +953,8 @@ def monster_parent(entry):
     expected = MONSTER_SKIN_TEMPLATE if config.get('materialRole') == 'monsterSkin' else MONSTER_CLOTH_TEMPLATE
     path = config.get('parentPath', '')
     parent = load(path)
-    if path.split('.')[0] != expected or not isinstance(parent, unreal.Material):
-        raise RuntimeError('怪物母材质缺失或类型不正确：' + expected)
+    if template_source(entry).split('.')[0] != expected or not isinstance(parent, unreal.Material):
+        raise RuntimeError('怪物母材质缺失或类型不正确：' + (path or expected))
     parameters = material_parameters(parent, entry)
     for channel in entry.get('textures', {}):
         if channel not in parameters:
@@ -1208,13 +1227,13 @@ def retiring_blockout_materials(suit, entry, obj):
 
 def validate_shared_blockout(entry):
 	config = entry['config']
-	if config.get('family') not in SHARED_BLOCKOUT_FAMILIES or config.get('parentPath') != SHARED_BLOCKOUT_PARENT:
+	if config.get('family') not in SHARED_BLOCKOUT_FAMILIES or template_source(entry) != SHARED_BLOCKOUT_PARENT:
 		raise RuntimeError('共享贴图 Blockout 需要指定 M_Blockout_AITex')
 	if not config.get('virtualTexture') or not entry.get('textures', {}).get('D'):
 		raise RuntimeError('共享贴图 Blockout 需要 VT 贴图和 D 底色')
-	parent = load(SHARED_BLOCKOUT_PARENT)
+	parent = load(config['parentPath'])
 	if not isinstance(parent, unreal.Material):
-		raise RuntimeError('共享贴图 Blockout 母材质缺失，请同步 ' + SHARED_BLOCKOUT_PARENT)
+		raise RuntimeError('共享贴图 Blockout 母材质缺失，请同步 ' + config['parentPath'])
 	missing = set(entry['textures']) - set(base_material_parameters(parent, entry))
 	if missing:
 		raise RuntimeError('M_Blockout_AITex 缺少贴图参数：' + '、'.join(SHARED_BLOCKOUT_PARAMETERS.get(k, k) for k in sorted(missing)))
@@ -1386,10 +1405,12 @@ def validate_entry(entry, deleted_owners=()):
         if config.get('sourceSlotOwner'):
             import assethive_rig_material
             assethive_rig_material.validate(config['blockoutMaterial'])
+            if entry.get('templateSource'):
+                assethive_rig_material.parent(config['blockoutMaterial'].get('opacity', 1) < 1, config['parentPath'])
             return
         if 'blockoutMaterial' in config:
             import assethive_blockout
-            assethive_blockout.validate(config['blockoutMaterial'])
+            assethive_blockout.validate(config['blockoutMaterial'], config.get('parentPath') if entry.get('templateSource') else None)
             return
         if item_material_entry(entry):
             item_parent(entry)
@@ -1401,11 +1422,11 @@ def validate_entry(entry, deleted_owners=()):
             expected = {'hero_face': 'M_Char_Face', 'hero_hair': 'M_Char_Hair', 'hero_eyebrow': 'M_Char_EyeBrow', 'hero_eye': 'M_Char_Eye_CustomIris'}.get(config['materialRole'])
             if config['materialRole'] == 'hero_eye' and config.get('virtualTexture'):
                 expected = 'M_Char_Eye_CustomIris_VT'
-            if config.get('parentPath') != '/Game/MaterialLibrary/Character/Common/' + str(expected):
+            if template_source(entry) != '/Game/MaterialLibrary/Character/Common/' + str(expected):
                 raise RuntimeError('脸部/头发母材质映射不正确')
             parent = load(config['parentPath'])
             if not parent:
-                raise RuntimeError('脸部/头发母材质缺失')
+                raise RuntimeError('脸部/头发母材质缺失：' + config['parentPath'])
             missing = set(entry.get('textures', {})) - set(material_parameters(parent, entry))
             if missing:
                 raise RuntimeError('母材质缺少贴图参数：' + ', '.join(sorted(missing)))
@@ -1417,7 +1438,7 @@ def validate_entry(entry, deleted_owners=()):
             monster_parent(entry)
             return
         parent = load(entry['config'].get('parentPath'))
-        if not parent or not entry['config']['parentPath'].startswith(TEMPLATE):
+        if not parent or not template_source(entry).startswith(TEMPLATE):
             raise RuntimeError('套装母材质模板缺失，请核对 P4 同步和 UE 工程：' + (entry['config'].get('parentPath') or '未指定路径'))
         parameters = material_parameters(parent)
         if not MEL.get_material_instance_static_switch_parameter_value(parent, 'Use VT'):
@@ -1507,7 +1528,7 @@ def normalize_character_lod_policy(job):
                     config.pop(key, None)
 
 
-def rescan_local_suit_files(paths):
+def rescan_local_suit_files(paths, *, configured=False):
     """After a P4 sync the editor may not yet have indexed these exact packages."""
     if not (hasattr(unreal, 'AssetRegistryHelpers') and hasattr(unreal, 'Paths')
             and hasattr(EAL, 'does_asset_exist')):
@@ -1515,7 +1536,7 @@ def rescan_local_suit_files(paths):
     files = set()
     for path in set(paths):
         package = (path or '').split('.', 1)[0]
-        if (not package.startswith(('/Game/Characters/', TEMPLATE))
+        if ((not configured and not package.startswith(('/Game/Characters/', TEMPLATE)))
                 or not re.fullmatch(r'/Game/(?:\w+/)*\w+', package)
                 or EAL.does_asset_exist(package)):
             continue
@@ -1700,6 +1721,16 @@ def inspect(job):
     assethive_material_handoff.prepare(job, saved_material_entry,
                                       lambda key: records.get(key, {}).get('path') or planned.get(key, {}).get('targetPath'),
                                       material_geometry_matches)
+    templates = job.get('materialTemplates', {})
+    configured_paths = set()
+    for suit in job['suits']:
+        for item in suit['entries']:
+            apply_template_path(item, templates)
+            if item.get('templateSource'):
+                configured_paths.add(item['config']['parentPath'])
+            configured_paths.update(rule['to'] for rule in item.get('publicMaterialRules', []))
+    if configured_paths:
+        rescan_local_suit_files(configured_paths, configured=True)
     rescan_local_suit_files(path for suit in job['suits'] for item in suit['entries']
                             if item['kind'] in ('skeletalMesh', 'staticMesh') and item['targetPath'].startswith(ROOT)
                             for path in item.get('externalMaterials', {}).values())
@@ -2089,7 +2120,7 @@ def inspect(job):
     if job.get('removals'):
         import assethive_resource_removals
         return assethive_resource_removals.inspect(job, rows, records, association_api)
-    return {'entries': rows, 'inspectToken': digest(rows)}
+    return {'entries': rows, 'inspectToken': digest([rows, templates] if templates else rows)}
 
 
 def validate_lod_sources(entry):
@@ -2593,7 +2624,7 @@ def configure_hair_instance(obj, entry, previous):
 
 
 
-def complete_rig_import_materials(obj, entry, previous, records, by_key, resolved, rows, asset_id):
+def complete_rig_import_materials(obj, entry, previous, records, by_key, resolved, rows, asset_id, templates=None):
     """Finish bindings against the slots UE actually kept after reimport."""
     if entry.get('materialHandoff', {}).get('version') != 2:
         return
@@ -2605,6 +2636,7 @@ def complete_rig_import_materials(obj, entry, previous, records, by_key, resolve
         material = previous.get(slot_name(slot)) or slot.material_interface
         actual[name] = object_path(material) if material and not is_default_mesh_material(material) else ''
     for material in assethive_material_handoff.complete_imported_rig_bindings(entry, actual):
+        apply_template_path(material, templates or {})
         key, path = material['key'], material['targetPath']
         row = {'assetId': asset_id, 'key': key, 'name': material['name'], 'kind': 'material',
                'targetPath': path, 'action': 'added', 'status': 'failed'}
@@ -2614,7 +2646,8 @@ def complete_rig_import_materials(obj, entry, previous, records, by_key, resolve
             current = load(path)
             if current and str(EAL.get_metadata_tag(current, KEY)) != key:
                 raise RuntimeError('SK 基础材质位置已被其他资源占用：' + path)
-            current = assethive_rig_material.apply(current, path, material['config']['blockoutMaterial'])
+            current = assethive_rig_material.apply(current, path, material['config']['blockoutMaterial'],
+                                                   material['config']['parentPath'] if material.get('templateSource') else None)
             saved = {**material, 'appliedMaterial': current_material_values(current, material), 'materialBindingVersion': 1}
             save(current, saved)
             resolved[key] = current
@@ -2753,10 +2786,12 @@ def apply_job(job):
                     if decision != 'keepUE':
                         if entry['config'].get('sourceSlotOwner'):
                             import assethive_rig_material
-                            obj = assethive_rig_material.apply(obj, destination, entry['config']['blockoutMaterial'])
+                            obj = assethive_rig_material.apply(obj, destination, entry['config']['blockoutMaterial'],
+                                                              entry['config']['parentPath'] if entry.get('templateSource') else None)
                         else:
                             import assethive_blockout
-                            obj = assethive_blockout.apply(obj, destination, entry['config']['blockoutMaterial'])
+                            obj = assethive_blockout.apply(obj, destination, entry['config']['blockoutMaterial'],
+                                                         entry['config']['parentPath'] if entry.get('templateSource') else None)
                 elif entry['kind'] == 'material':
                     parent = item_parent(entry) if item_material_entry(entry) else weapon_parent(entry) if weapon_material_entry(entry) else monster_parent(entry) if monster_material_entry(entry) else load(entry['config']['parentPath'])
                     if not obj:
@@ -2862,7 +2897,7 @@ def apply_job(job):
                                     and not same_ue_package(row.get('weaponStaticPeer'), peer)):
                                 raise RuntimeError('武器静态模型重复，导入期间发现额外模型。请先检查来源和引用，勿一并提交。\n' + peer)
                         if entry['kind'] == 'skeletalMesh':
-                            complete_rig_import_materials(obj, entry, prior_rig_bindings, records, by_key, resolved, supplemental_rows, row['assetId'])
+                            complete_rig_import_materials(obj, entry, prior_rig_bindings, records, by_key, resolved, supplemental_rows, row['assetId'], job.get('materialTemplates'))
                             row['materialBindings'] = entry.get('materialBindings', [])
                             row['effectiveExternalMaterials'] = entry.get('externalMaterials', {})
                             row['effectiveDependencies'] = sorted(set(entry.get('materials', {}).values()))
@@ -3038,6 +3073,7 @@ def apply_job(job):
 def suit_status(job):
     if job.get('capabilityProbe'):
         capabilities = ['characterModelStagesV1', 'characterUpdateScopeV1', 'characterAssociationSearchPathV1', 'characterPublicMaterialsV1', 'characterStatusV2', 'characterLinkOnlyV1', 'characterLodResetV2', 'characterBlockoutV1', 'characterBlockoutInstancesV2', 'characterShadingMaskV1', 'characterMaterialHandoffV1', 'characterMaterialHandoffV2', 'characterAssociationSyncV1', 'characterPathAssociationV1', 'characterSharedReferencesV1']
+        capabilities.append('characterMaterialTemplatesV1')
         library = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
         if library and hasattr(library, 'query_character_status_assets'):
             capabilities.append('characterStatusV3')
@@ -3112,12 +3148,31 @@ def suit_status(job):
     return {'entries': rows}
 
 
+def asset_query_issue():
+    # AssetSubsystem returns false for every package during PIE, even for
+    # indexed packages. Don't turn that into a missing-asset receipt.
+    if not hasattr(unreal, 'LevelEditorSubsystem') or not hasattr(unreal, 'get_editor_subsystem'):
+        return ''
+    levels = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
+    if levels and levels.is_in_play_in_editor():
+        return 'UE 正在播放或模拟。请先停止播放或模拟，再点“重新检查”。无需重传 FBX。'
+    if not EAL.does_asset_exist('/Engine/EngineMaterials/DefaultMaterial'):
+        return 'UE 暂时无法查询资源，连引擎默认材质也无法读取。请停止播放或模拟，等工程加载完成后重新检查。未修改资产或关联。'
+    return ''
+
+
 def run_job_file(input_path, output_path):
     try:
         with open(input_path, encoding='utf-8-sig') as source:
             job = json.load(source)
         if job.get('version') != 1:
             raise RuntimeError('Unsupported Suit protocol')
+        if not (job.get('phase') == 'status' and job.get('capabilityProbe')):
+            issue = asset_query_issue()
+            if issue:
+                with open(output_path, 'w', encoding='utf-8') as output:
+                    json.dump({'error': issue, 'entries': []}, output, ensure_ascii=False)
+                return
         if job.get('phase') in ('pathInspect', 'pathApply'):
             import runpy
             result = runpy.run_path(os.path.join(os.path.dirname(__file__), 'assethive_path_association.py'))['run'](job)
