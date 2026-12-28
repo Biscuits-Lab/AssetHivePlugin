@@ -2,7 +2,14 @@
 
 Download the plugin from [Releases](https://github.com/Biscuits-Lab/AssetHivePlugin/releases).
 
-The current source version is **1.2.33**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
+The current source version is **1.2.35**. Extract the AssetHive folder into your project Plugins directory and rebuild it with your project's engine. Close Unreal Editor before replacing an existing installation.
+
+## 1.2.35
+
+- Check Nanite Foliage bone counts and triangle counts for the whole plant, including each placed Assembly part. Existing meshes can still receive material and texture updates.
+- Limit Micro foliage to 10,000 triangles per opaque static Nanite variant.
+- Use the current Zion scene folders and names for new assets and preserve existing paths on reimport.
+- Keep cloth mappings and collision links when updating compatible skeletal mesh weights.
 
 ## 1.2.33
 
