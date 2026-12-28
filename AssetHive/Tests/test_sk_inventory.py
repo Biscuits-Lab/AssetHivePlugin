@@ -1,7 +1,12 @@
 import json
-from types import SimpleNamespace
+import sys
 import unittest
+from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'Content/Python'))
 from test_suit_import import module
 import assethive_sk_inventory as inventory
 
@@ -15,6 +20,89 @@ def native(bindings, sections):
     def read(obj):
         return json.dumps(dict(path=obj.get_path_name(), bindings=bindings, levels=[dict(sections=sections)]))
     return SimpleNamespace(inspect_character_sk=read)
+
+
+class EmbeddedClothTests(unittest.TestCase):
+    def setUp(self):
+        self.mesh = Mesh()
+        self.package = SimpleNamespace(get_path_name=lambda: '/Game/SK_Upper')
+        self.mesh.get_outer = lambda: self.package
+        self.properties = dict(mesh_clothing_assets=[
+            SimpleNamespace(get_class=lambda: SimpleNamespace(get_name=lambda: 'ClothingAssetCommon'))],
+            physics_asset=None, skeleton=SimpleNamespace(get_path_name=lambda: '/Game/Rig.Rig'))
+        self.mesh.get_editor_property = self.properties.__getitem__
+        self.report = dict(path=self.mesh.get_path_name(), sameLod=True, bindings=[
+            dict(guid='old', binding=self.mesh.get_path_name() + ':OldCloth', ca='', phys='/Game/Phys.Phys')],
+            levels=[dict(index=i, sections=[dict(index=0, vertices=200),
+                dict(index=2, vertices=100, guid='old', clothLod=i, mappingCount=100, totalMappings=100)])
+                for i in range(6)])
+        self.library = SimpleNamespace(inspect_character_sk=lambda _: json.dumps(self.report))
+        self.dirty = []
+        self.utility = SimpleNamespace(get_dirty_content_packages=lambda: self.dirty)
+        self.api = SimpleNamespace(unreal=SimpleNamespace(AssetHiveModelCatalogLibrary=self.library,
+            EditorLoadingAndSavingUtils=self.utility, ReloadPackagesInteractionMode=SimpleNamespace(ASSUME_POSITIVE=1)),
+            same_mesh_source=lambda *_: False, EAL=SimpleNamespace(load_asset=lambda _: self.mesh))
+        self.row = dict(action='updated')
+
+    def protect(self, **entry):
+        return inventory.protect_reimport(self.mesh, entry, self.row, {}, self.api)
+
+    def test_weight_update_needs_no_delivery_and_preserves_cloth_only_physics(self):
+        before = self.protect()
+        self.assertEqual(len(before['sections']), 6)
+        self.assertEqual(before['physics'], '')
+        self.assertEqual(before['bindings'][0]['phys'], '/Game/Phys.Phys')
+        self.assertEqual(json.loads(json.dumps(self.row))['legacyCloth'], before)
+        self.report['sourceMd5'] = 'new-fbx'
+        inventory.verify_legacy_cloth(self.mesh, self.library, before)
+
+    def test_changed_binding_physics_or_single_lod_cannot_pass_verification(self):
+        before = self.protect()
+        original = deepcopy(self.report)
+        for change in (dict(guid=''), dict(mappingCount=0), dict(mappingCount=99),
+                       dict(totalMappings=0), dict(clothLod=0), dict(index=1), dict(guid='another')):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                self.report = deepcopy(original)
+                self.report['levels'][4]['sections'][1].update(change)
+                inventory.verify_legacy_cloth(self.mesh, self.library, before)
+        self.report = deepcopy(original)
+        self.report['bindings'][0]['phys'] = ''
+        with self.assertRaises(RuntimeError):
+            inventory.verify_legacy_cloth(self.mesh, self.library, before)
+        self.report = original
+        self.properties['physics_asset'] = SimpleNamespace(get_path_name=lambda: '/Game/Other.Other')
+        with self.assertRaises(RuntimeError):
+            inventory.verify_legacy_cloth(self.mesh, self.library, before)
+
+    def test_cannot_replace_dirty_mesh_or_change_rig_or_external_ca(self):
+        self.dirty.append(self.package)
+        with self.assertRaisesRegex(RuntimeError, '未保存'):
+            self.protect()
+        self.dirty.clear()
+        with self.assertRaisesRegex(RuntimeError, '骨架'):
+            self.protect(skeletonParentChanges=['arm'])
+        with self.assertRaisesRegex(RuntimeError, '骨架'):
+            self.protect(skeletonAddedBones=['extra'])
+        self.report['bindings'][0]['ca'] = '/Game/CA.CA'
+        with self.assertRaises(RuntimeError):
+            self.protect()
+        self.assertNotIn('legacyCloth', self.row)
+
+    def test_restore_reloads_only_original_mesh_and_rechecks_bindings(self):
+        before = self.protect()
+        calls = []
+        def reload(packages, mode):
+            calls.append((packages, mode))
+            return True, ''
+        self.utility.reload_packages = reload
+        inventory.restore_legacy_mesh(self.package, before, self.api)
+        self.assertEqual(calls, [([self.package], 1)])
+        self.report['levels'].pop()
+        with self.assertRaises(RuntimeError):
+            inventory.restore_legacy_mesh(self.package, before, self.api)
+        self.utility.reload_packages = lambda *_: (False, 'reload error')
+        with self.assertRaisesRegex(RuntimeError, 'reload error'):
+            inventory.restore_legacy_mesh(self.package, before, self.api)
 
 
 class SkInventoryTests(unittest.TestCase):

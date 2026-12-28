@@ -91,6 +91,48 @@ def inspect_targets(job, api):
     return {'entries': rows}
 
 
+def legacy_cloth_state(obj, library):
+    """Legacy ClothingAssetCommon is embedded in the mesh, with no CA source."""
+    report = read_mesh(obj, library)
+    refs = report['bindings']
+    bound = []
+    for level in report['levels']:
+        for section in level['sections']:
+            count = section.get('mappingCount', 0)
+            total = section.get('totalMappings', 0)
+            vertices = section.get('vertices', 0)
+            if section.get('guid') or count or total:
+                # A vertex can have more than one influence.
+                if (not section.get('guid') or section.get('clothLod', -1) < 0 or
+                        not 0 < vertices <= count <= total or count % vertices):
+                    raise RuntimeError('内嵌布料分区映射不完整。')
+                bound.append([level['index'], section])
+    guids = {ref['guid'] for ref in refs}
+    if (not refs or len(guids) != len(refs) or guids != {s['guid'] for _, s in bound}
+            or any(ref.get('ca') or not ref['binding'].startswith(report['path'] + ':') for ref in refs)):
+        raise RuntimeError('内嵌布料引用与分区不一致。')
+    physics = obj.get_editor_property('physics_asset')
+    return dict(bindings=refs, levels=len(report['levels']), sections=bound, skeleton=obj.get_editor_property('skeleton').get_path_name(),
+                physics=physics.get_path_name() if physics else '', sameLod=report.get('sameLod'))
+
+
+def verify_legacy_cloth(obj, library, before):
+    # UE restores embedded clothing during linked FBX reimport. A successful
+    # factory result alone does not guarantee it restored every LOD.
+    if legacy_cloth_state(obj, library) != before:
+        raise RuntimeError('重导后内嵌布料的分区、骨架或碰撞关联发生变化。')
+
+
+def restore_legacy_mesh(package, before, api):
+    """Only reload the package that was clean immediately before reimport."""
+    path = package.get_path_name()
+    utility = api.unreal.EditorLoadingAndSavingUtils
+    restored, reason = utility.reload_packages([package], api.unreal.ReloadPackagesInteractionMode.ASSUME_POSITIVE)
+    if not restored:
+        raise RuntimeError(str(reason) or 'UE 无法重新加载模型。')
+    verify_legacy_cloth(api.EAL.load_asset(path), api.unreal.AssetHiveModelCatalogLibrary, before)
+
+
 def protect_reimport(obj, entry, row, prior, api, delivery=None):
     """Match the apply branch. A material-only update does not reimport the SK."""
     if not obj or row['action'] in ('unchanged', 'retained', 'repair', 'renamed', 'relinked'):
@@ -103,23 +145,30 @@ def protect_reimport(obj, entry, row, prior, api, delivery=None):
         if obj.get_editor_property('mesh_clothing_assets'):
             raise RuntimeError('当前 SK 有布料引用，请更新插件并核对布料后再重导')
         return
-    # A clothing reference alone already rules out an unprotected FBX
-    # replacement. Do not wait for a render build just to reach that decision.
-    # Empty or unreadable references prove nothing: still check orphan mappings.
+    # An embedded legacy asset has no CA or USD. Other reference types still
+    # take the fast guard. Empty references may hide orphan mappings.
     if not delivery or not delivery.get('pointSource'):
         try:
             references = obj.get_editor_property('mesh_clothing_assets')
         except Exception:
             references = None
         if references:
+            if not delivery and all(hasattr(ref, 'get_class') and ref.get_class().get_name() == 'ClothingAssetCommon'
+                                    for ref in references):
+                if entry.get('skeletonParentChanges') or entry.get('skeletonAddedBones'):
+                    raise RuntimeError('骨架结构有变，请先核对原有内嵌布料与骨骼。')
+                if obj.get_outer() in api.unreal.EditorLoadingAndSavingUtils.get_dirty_content_packages():
+                    raise RuntimeError('当前模型有未保存的修改，请先保存该模型再重导。')
+                state = legacy_cloth_state(obj, library)
+                row['legacyCloth'] = state
+                return state
             raise RuntimeError('已保护现有布料引用，未重导模型。请在布料页补齐与新版 SK 匹配的同名标记 FBX 和配套 USD。')
     report = read_mesh(obj, library)
     sections = [s for level in report['levels'] for s in level['sections']]
     bound = [s for s in sections if s.get('guid')]
     if report['bindings'] or bound or any(s.get('totalMappings') for s in sections):
         row['skInventory'] = report
-        # Only relax the old guard for a complete managed delivery. A legacy FBX
-        # reimport can lose every section while keeping the original wrappers.
+        # External CA wrappers still require a complete managed delivery.
         if (delivery and delivery.get('pointSource') and hasattr(library, 'process_character_cloth')
                 and delivery.get('sk', '').casefold() == entry.get('name', '').casefold() and report['bindings']):
             names = {os.path.splitext(f['name'])[0].casefold() for f in delivery['sources']}

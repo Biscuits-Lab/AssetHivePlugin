@@ -2745,6 +2745,7 @@ def apply_job(job):
             key = row['key']
             if row['action'] in ('retained', 'removeUE'):
                 continue
+            legacy_package = None
             entry = by_key[key]
             decision = decisions.get(key, '')
             if decision == 'skip' or row['status'] == 'blocked' or (row['status'] == 'missing' and decision != 'restore') or (row['status'] == 'conflict' and decision not in ('adopt', 'keepUE', 'applyMapping')):
@@ -2885,7 +2886,11 @@ def apply_job(job):
                         lod_only = bool(obj and same_mesh_source(prior, entry) and not entry.get('skeletonParentChanges') and not row.get('repairImportSettings'))
                         if obj and entry['kind'] == 'skeletalMesh' and not lod_only:
                             import assethive_sk_inventory
-                            assethive_sk_inventory.protect_reimport(obj, entry, row, prior, shared_api, delivery)
+                            legacy_cloth = assethive_sk_inventory.protect_reimport(obj, entry, row, prior, shared_api, delivery)
+                            if legacy_cloth:
+                                legacy_package = obj.get_outer()
+                                unreal.log('AssetHiveSuitProgress:%d|正在重导并恢复内嵌布料 · %s' % (
+                                    30 + int(index * 70 / max(1, len(checked['entries']))), row['name']))
                         reset = bool(obj and entry['kind'] in ('staticMesh', 'skeletalMesh') and lod_reset_pending(obj, entry))
                         if reset:
                             reset_model_lods(obj, entry)
@@ -2962,6 +2967,9 @@ def apply_job(job):
                     synchronize_owned_helpers(entry, obj)
                 if entry['kind'] in ('staticMesh', 'skeletalMesh'):
                     verify_lod_report(entry, lod_policy_report(obj, entry))
+                if legacy_package is not None:
+                    assethive_sk_inventory.verify_legacy_cloth(obj, unreal.AssetHiveModelCatalogLibrary, legacy_cloth)
+                    legacy_package = None
                 saved = {field: value for field, value in entry.items() if field not in ('bones', 'targetBones', 'skeletonHierarchyApproval', 'skeletonParentChanges', 'skeletonConflict')}
                 if records.get(key, {}).get('linkRevision'):
                     saved['linkRevision'] = records[key]['linkRevision']
@@ -3079,6 +3087,12 @@ def apply_job(job):
                     timings['registryMs'] += round((time.perf_counter() - stage) * 1000)
             except Exception as error:
                 row.update(status='failed', message=str(error))
+                if legacy_package is not None:
+                    try:
+                        assethive_sk_inventory.restore_legacy_mesh(legacy_package, legacy_cloth, shared_api)
+                        row['message'] += ' 已恢复原模型和内嵌布料。'
+                    except Exception as restore_error:
+                        row['message'] += ' 未保存，恢复失败，请勿保存此模型。' + str(restore_error)
                 unreal.log_error('AssetHive Suit: ' + traceback.format_exc())
     checked['entries'].extend(supplemental_rows)
     ensure_job_saved(checked['entries'], resolved, by_key)
