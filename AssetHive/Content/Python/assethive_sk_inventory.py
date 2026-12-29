@@ -91,8 +91,25 @@ def inspect_targets(job, api):
     return {'entries': rows}
 
 
+def _unbound_embedded_cloth(report):
+    # 旧 SK 可保留未启用的内嵌布料。只接受每级都明确报告零映射的情况。
+    for ref in report['bindings']:
+        guid = ref.get('guid', '')
+        if ref.get('ca') != '' or not re.fullmatch('[0-9a-fA-F]{32}', guid or '') or not int(guid, 16):
+            return False
+    for index, level in enumerate(report['levels']):
+        if level.get('index') != index or not level.get('sections'):
+            return False
+        for slot, section in enumerate(level['sections']):
+            if (section.get('index') != slot or section.get('vertices', 0) <= 0
+                    or 'guid' in section or 'clothLod' in section
+                    or section.get('mappingCount') != 0 or section.get('totalMappings') != 0):
+                return False
+    return True
+
+
 def preserved_cloth_state(obj, library):
-    """仅复用当前 SK 的有效绑定，不从磁盘重导外部 CA 或 PHYS。"""
+    """保留 SK 的布料对象和原有绑定状态，不从磁盘重导外部 CA 或 PHYS。"""
     report = read_mesh(obj, library)
     refs = report['bindings']
     wrappers = obj.get_editor_property('mesh_clothing_assets')
@@ -117,8 +134,9 @@ def preserved_cloth_state(obj, library):
                         not 0 < vertices <= count <= total or count % vertices):
                     raise RuntimeError('布料分区映射不完整。')
                 bound.append([level['index'], section])
-    guids = {ref['guid'] for ref in refs}
-    if (len(guids) != len(refs) or guids != {s['guid'] for _, s in bound}
+    guids = {ref.get('guid', '') for ref in refs}
+    matched = guids == {s['guid'] for _, s in bound} if bound else _unbound_embedded_cloth(report)
+    if (not matched or len(guids) != len(refs)
             or any(not ref['binding'].startswith(report['path'] + ':') for ref in refs)):
         raise RuntimeError('布料引用与分区不一致。')
     physics = obj.get_editor_property('physics_asset')
@@ -169,7 +187,11 @@ def protect_reimport(obj, entry, row, prior, api, delivery=None):
                 if obj.get_outer() in api.unreal.EditorLoadingAndSavingUtils.get_dirty_content_packages():
                     raise RuntimeError('当前模型有未保存的修改，请先保存该模型再重导。')
                 state = preserved_cloth_state(obj, library)
-                if any(ref.get('ca') for ref in state['bindings']):
+                if not state['sections']:
+                    if entry.get('skeletonPath') and not api.same_ue_package(entry['skeletonPath'], state['skeleton']):
+                        raise RuntimeError('所选骨架与原模型不一致，无法保留内嵌布料。')
+                    row['message'] = '保留未绑定的内嵌布料，更新模型。不会自动绑定布料。'
+                elif any(ref.get('ca') for ref in state['bindings']):
                     if not hasattr(library, 'reimport_character_skin_weights'):
                         raise RuntimeError('请更新 UE 插件并重启编辑器，当前版本不支持保留外部 CA 更新权重。')
                     if entry.get('skeletonPath') and not api.same_ue_package(entry['skeletonPath'], state['skeleton']):

@@ -47,6 +47,77 @@ class EmbeddedClothTests(unittest.TestCase):
     def protect(self, **entry):
         return inventory.protect_reimport(self.mesh, entry, self.row, {}, self.api)
 
+    def unbound_legacy(self):
+        self.properties['mesh_clothing_assets'] *= 2
+        self.api.same_ue_package = module.same_ue_package
+        self.report['bindings'] = [
+            dict(guid=char * 32, binding=self.mesh.get_path_name() + ':' + char, ca='', phys='/Game/Phys.Phys')
+            for char in 'AB']
+        self.report['levels'] = [dict(index=0, sections=[
+            dict(index=i, vertices=100, mappingCount=0, totalMappings=0) for i in range(2)])]
+
+    def test_unbound_embedded_objects_survive_new_material_sections(self):
+        self.unbound_legacy()
+        before = self.protect(skeletonPath='/Game/Rig')
+        self.assertEqual(before['sections'], [])
+        self.assertEqual(len(before['bindings']), 2)
+        self.assertIn('未绑定', self.row['message'])
+        self.report['levels'][0]['sections'] = [
+            dict(index=i, vertices=50, mappingCount=0, totalMappings=0) for i in range(6)]
+        inventory.verify_preserved_cloth(self.mesh, self.library, before)
+        self.report['bindings'][0]['phys'] = ''
+        with self.assertRaises(RuntimeError):
+            inventory.verify_preserved_cloth(self.mesh, self.library, before)
+
+    def test_no_unbound_exception_for_partial_unknown_or_external_cloth(self):
+        self.unbound_legacy()
+        level = self.report['levels'][0]
+        original = deepcopy(level['sections'])
+        for sections in ([], [dict(index=0, vertices=100)], [original[1]], [dict(original[0], totalMappings=10)],
+                         [dict(original[0], clothLod=0)],
+                         [dict(original[0], guid='A' * 32, clothLod=0, totalMappings=100, mappingCount=100)]):
+            with self.subTest(sections=sections), self.assertRaises(RuntimeError):
+                level['sections'] = sections
+                self.protect()
+        level['sections'] = original
+        self.report['bindings'][1]['guid'] = 'A' * 32
+        with self.assertRaises(RuntimeError):
+            self.protect()
+        self.external()
+        self.report['levels'] = [dict(index=0, sections=original)]
+        with self.assertRaises(RuntimeError):
+            self.protect()
+
+    def test_unbound_embedded_cloth_requires_the_same_rig_and_all_lods(self):
+        self.unbound_legacy()
+        with self.assertRaisesRegex(RuntimeError, '骨架'):
+            self.protect(skeletonPath='/Game/Other')
+        second = deepcopy(self.report['levels'][0])
+        second['index'] = 1
+        self.report['levels'].append(second)
+        before = self.protect()
+        del second['sections'][1]['totalMappings']
+        with self.assertRaises(RuntimeError):
+            self.protect()
+        self.report['levels'].pop()
+        with self.assertRaises(RuntimeError):
+            inventory.verify_preserved_cloth(self.mesh, self.library, before)
+
+    def test_unbound_embedded_cloth_rejects_invalid_identity_and_changed_bindings(self):
+        self.unbound_legacy()
+        before = self.protect()
+        ref = self.report['bindings'][0]
+        for bad in ('', '0' * 32, 'unknown'):
+            ref['guid'] = bad
+            with self.assertRaises(RuntimeError):
+                self.protect()
+        ref['guid'] = 'C' * 32
+        with self.assertRaises(RuntimeError):
+            inventory.verify_preserved_cloth(self.mesh, self.library, before)
+        ref['binding'] = '/Game/Other.Other:Cloth'
+        with self.assertRaises(RuntimeError):
+            self.protect()
+
     def test_weight_update_needs_no_delivery_and_preserves_cloth_only_physics(self):
         before = self.protect()
         self.assertEqual(len(before['sections']), 6)
