@@ -2738,6 +2738,7 @@ def apply_job(job):
     suit_by_key = {entry['key']: suit for suit in job['suits'] for entry in suit['entries']}
     resolved = {}
     supplemental_rows = []
+    updated_monsters = []
     pending_count = sum(row['action'] not in ('unchanged', 'retained') for row in checked['entries'])
     families = {asset.get('family', 'suit') for asset in job['suits']}
     labels = {'suit': '套装', 'weapon': '武器', 'monster': '怪物', 'npc': 'NPC', 'hair': '头发', 'face': '脸部', 'item': '玩法物件'}
@@ -3114,6 +3115,8 @@ def apply_job(job):
                     stage = time.perf_counter()
                     write_registry(records)
                     timings['registryMs'] += round((time.perf_counter() - stage) * 1000)
+                if ensure_joints:
+                    updated_monsters.append(row)
             except Exception as error:
                 row.update(status='failed', message=str(error))
                 if cloth_package is not None:
@@ -3125,6 +3128,17 @@ def apply_job(job):
                 unreal.log_error('AssetHive Suit: ' + traceback.format_exc())
     checked['entries'].extend(supplemental_rows)
     ensure_job_saved(checked['entries'], resolved, by_key)
+    for row in updated_monsters:
+        if row['status'] != 'success':
+            continue
+        try:
+            import assethive_groom_bindings
+            count = assethive_groom_bindings.queue_for_mesh(resolved[row['key']])
+            if count:
+                row['message'] = (row.get('message', '') + f' 已安排 {count} 个 Groom 绑定预加载，编译完成后显示毛发。').strip()
+        except Exception as error:
+            # Optional cache warming must not turn a saved mesh into a failed send.
+            unreal.log_warning('AssetHive Groom: 无法安排预加载 ' + row['path'] + ' ' + str(error))
     if removal_rows:
         from types import SimpleNamespace
         import assethive_resource_removals
