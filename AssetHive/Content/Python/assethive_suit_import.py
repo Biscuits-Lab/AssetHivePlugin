@@ -2109,6 +2109,17 @@ def inspect(job):
                 row['message'] = (row.get('message', '') + ' 本次会同步 ' + str(len(updates)) + ' 个模型或材质的共享引用，无需重新绑定。').strip()
         except Exception as error:
             row.update(status='blocked', message=str(error))
+    import assethive_monster_bones as monster_bones
+    for _, entry in resources:
+        row = row_by_key[entry['key']]
+        if (row['status'] != 'ready' or row.get('sharedMeshOwner') or row['action'] in ('retained', 'renamed', 'relinked')
+                or not monster_bones.is_body(job, entry)):
+            continue
+        try:
+            monster_bones.plan(entry, row, load(row.get('path') or entry['targetPath']),
+                               load(entry['skeletonPath']), check_skeleton_extension_source_control)
+        except Exception as error:
+            row.update(status='blocked', message=str(error))
     # Compute protection after repairs and conflict decisions, before hashing the plan.
     import assethive_sk_inventory
     meshes = [entry for _, entry in resources if entry['kind'] == 'skeletalMesh']
@@ -2703,6 +2714,7 @@ def apply_job(job):
     if any(row['status'] == 'confirmation' and job.get('decisions', {}).get(row['key']) != 'skip' for row in checked['entries']):
         raise RuntimeError('骨架修改尚未确认，未开始发送。')
     import assethive_skeleton_policy
+    import assethive_monster_bones as monster_bones
     assethive_skeleton_policy.validate_batch([entry for suit in job['suits'] for entry in suit['entries']
                                              if job.get('decisions', {}).get(entry['key']) != 'skip'
                                              and entry.get('skeletonImportRequired') is not False])
@@ -2794,12 +2806,17 @@ def apply_job(job):
                     destination, obj = relocate_resource(obj, destination, entry['targetPath'])
                 if row['action'] in ('renamed', 'updatedRenamed'):
                     destination, obj = relocate_resource(obj, destination, entry['targetPath'])
+                ensure_joints = (row['action'] not in ('unchanged', 'retained', 'renamed', 'relinked')
+                                 and decision != 'keepUE' and monster_bones.is_body(job, entry))
+                prior_joints = monster_bones.mesh_joints(obj) if ensure_joints else {}
+                if ensure_joints and row.get('gameplaySkeletonAdditions'):
+                    writable_skeleton(entry)
                 if row.get('preserveExistingMaterial'):
                     if not obj:
                         raise RuntimeError('UE 材质在执行时缺失，请重新检查')
                     import assethive_existing_materials
                     assethive_existing_materials.apply_missing(obj, row.get('newTextureBindings', {}), resolved, shared_api)
-                elif row['action'] in ('unchanged', 'renamed', 'relinked') or row.get('repairItemCollisionOnly'):
+                elif row['action'] in ('unchanged', 'renamed', 'relinked') or row.get('repairItemCollisionOnly') or row.get('repairGameplayBonesOnly'):
                     if not obj:
                         raise RuntimeError('UE 资产在执行时缺失')
                     if row['action'] in ('renamed', 'relinked') and entry['kind'] != 'material' and entry.get('sourcePath'):
@@ -2961,6 +2978,9 @@ def apply_job(job):
                         obj.set_editor_property(prop, slots)
                         if static_reimport:
                             refresh_reimported_sections(obj)
+                if ensure_joints:
+                    expected_virtual = monster_bones.virtual_bones(obj) if row.get('gameplayBones') else set()
+                    row['restoredGameplayBones'] = monster_bones.restore(obj, entry, prior_joints, writable_skeleton)
                 if row.get('oldKey') and entry['kind'] == 'skeletalMesh' and owned_skeleton_entry(entry):
                     for prop, suffix, kind in [('skeleton', 'skeleton', 'weaponSkeleton'), ('physics_asset', 'physics', 'weaponPhysics')]:
                         helper = obj.get_editor_property(prop)
@@ -3009,6 +3029,10 @@ def apply_job(job):
                     else:
                         save(obj, saved)
                     timings['saveMs'] += round((time.perf_counter() - stage) * 1000)
+                if ensure_joints and row['restoredGameplayBones']:
+                    obj = monster_bones.refresh_virtual_bones(obj, expected_virtual)
+                    if row.get('gameplayBones'):
+                        row['message'] = row.get('message', '').replace('将自动补齐游戏挂点', '已自动补齐游戏挂点')
                 if shared_updates:
                     assethive_shared_references.apply(shared_updates, obj, entry, records, shared_api)
                     write_registry(records)
