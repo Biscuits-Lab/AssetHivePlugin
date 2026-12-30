@@ -1,6 +1,7 @@
 """Editor-only Suit import. Invoked by AssetHive's project-checked TCP dispatcher."""
 import hashlib
 import json
+import math
 import os
 import re
 import traceback
@@ -199,6 +200,41 @@ def legacy_fbx_reimport_required(obj, entry):
         return False
 
 
+def mismatched_pose_bone(job, mesh, entry):
+    """A disabled checkbox alone is not a reason to reimport a linked mesh."""
+    pose = entry.get('t0LocalPose')
+    if (not pose or not entry.get('useT0AsRefPose') or job.get('associationSync') or job.get('linkOnly')):
+        return ''
+    data = mesh.get_editor_property('asset_import_data')
+    if not isinstance(data, unreal.FbxSkeletalMeshImportData) or data.get_editor_property('use_t0_as_ref_pose'):
+        return ''
+    # Custom import transforms can intentionally offset the root or scale the mesh.
+    if (data.get_editor_property('import_uniform_scale') != 1.0
+            or any(data.get_editor_property('import_translation').to_tuple())
+            or any(data.get_editor_property('import_rotation').to_tuple())):
+        return ''
+    component = unreal.SkeletalMeshComponent()
+    try:
+        component.set_skeletal_mesh_asset(mesh)
+        for name, sample in pose.items():
+            bone = imported_bone_name(name)
+            index = component.get_bone_index(bone)
+            if index < 0 or str(component.get_parent_bone(bone)).lower() != (imported_bone_name(sample[0]) or 'none'):
+                continue
+            actual = component.get_ref_pose_transform(index)
+            if math.dist(actual.translation.to_tuple(), sample[1:4]) > 0.05:
+                return name
+            if sample[0]:
+                # q and -q are the same rotation. Ignore FBX rounding below 0.15 degrees.
+                q = sample[4:]
+                dot = sum(a*b for a, b in zip(actual.rotation.to_tuple(), q))
+                if abs(dot) < math.cos(math.radians(0.15) / 2) * math.hypot(*q):
+                    return name
+        return ''
+    finally:
+        component.set_skeletal_mesh_asset(None)
+
+
 def same_mesh_source(saved, entry):
     """Appearance and LOD changes do not require importing base geometry again."""
     if entry.get('kind') not in ('staticMesh', 'skeletalMesh'):
@@ -212,6 +248,32 @@ def same_mesh_source(saved, entry):
                    'materialMode', 'blockoutFallback', 'itemMaterialVersion', 'deferMaterials'}
     return ({key: value for key, value in saved.get('config', {}).items() if key not in independent}
             == {key: value for key, value in entry.get('config', {}).items() if key not in independent})
+
+
+def private_root_repair(mesh, entry, bone):
+    """Limit Skeleton writes to the same bad root on a proven single-mesh rig."""
+    if (not owned_skeleton_entry(entry) or entry.get('linkedSkeletonPath') or entry['config'].get('skeletonOverride')
+            or entry['t0LocalPose'].get(bone) != ['', 0, 0, 0] or not entry.get('targetBones')):
+        return False
+    skeleton = mesh.get_editor_property('skeleton')
+    if (not skeleton or not same_ue_package(object_path(skeleton), entry['skeletonPath'])
+            or str(EAL.get_metadata_tag(skeleton, KEY)) != entry['key'] + ':skeleton'):
+        return False
+    # Updating the Skeleton replaces its entire reference pose. Never do this
+    # with extra bones, other dependents, or uncommitted editor changes.
+    target = {b['name']: b['parent'] for b in entry['targetBones']}
+    if target.get(bone) != '' or target != {b['name']: b['parent'] for b in entry['bones']}:
+        return False
+    references = EAL.find_package_referencers_for_asset(entry['skeletonPath'], load_assets_to_confirm=False)
+    if len(references) != 1 or not same_ue_package(str(references[0]), object_path(mesh)):
+        return False
+    root = skeleton.get_reference_pose().get_ref_bone_pose(bone)
+    if math.hypot(*root.translation.to_tuple()) <= 0.05:
+        return False
+    if skeleton.get_outer() in unreal.EditorLoadingAndSavingUtils.get_dirty_content_packages():
+        raise RuntimeError('独立骨架有未保存的修改，请先保存后再检查参考姿势。')
+    check_skeleton_extension_source_control(entry, pose_repair=True)
+    return True
 
 
 def missing_owned_weapon_rig(entry, linked_path, mesh):
@@ -1186,9 +1248,9 @@ def resolve_hero_shared_materials(entry):
             entry.setdefault('externalMaterials', {})[slot] = paths[role]
 
 
-def check_skeleton_extension_source_control(entry):
+def check_skeleton_extension_source_control(entry, pose_repair=False):
     """Read-only check, used during inspection and again immediately before import."""
-    if not entry.get('skeletonAddedBones') and not entry.get('skeletonParentChanges'):
+    if not pose_repair and not entry.get('skeletonAddedBones') and not entry.get('skeletonParentChanges'):
         return
     path = entry['skeletonPath'].split('.', 1)[0]
     control = getattr(unreal, 'SourceControl', None)
@@ -1812,6 +1874,7 @@ def inspect(job):
                          '%s %d/%d · %s' % (label, position + 1, len(resources), entry['name']))
         row = {'assetId': suit['assetId'], 'key': entry['key'], 'name': entry['name'], 'kind': entry['kind'],
                'partSlot': entry.get('partSlot', ''), 'targetPath': entry['targetPath'], 'status': 'ready', 'action': 'added', 'message': ''}
+        pose_bone = ''
         try:
             previous = records.get(entry['key'], {})
             matches = located.get(entry['key'], [])
@@ -1903,9 +1966,10 @@ def inspect(job):
                 # is never trusted from the desktop or a previous receipt.
                 entry['skeletonImportRequired'] = True
                 if obj and entry.get('skeletonPath') and hasattr(obj, 'get_editor_property'):
+                    pose_bone = mismatched_pose_bone(job, obj, entry)
                     actual_skeleton = obj.get_editor_property('skeleton')
                     prior = receipt(obj, previous)
-                    if (same_ue_package(object_path(actual_skeleton), entry.get('skeletonPath'))
+                    if (not pose_bone and same_ue_package(object_path(actual_skeleton), entry.get('skeletonPath'))
                             and (same_mesh_source(prior, entry) or imported_source_matches(obj, entry))):
                         entry['skeletonImportRequired'] = False
             known_existing = preserve_materials and existing_materials.known(entry, obj, previous, association_api)
@@ -2037,6 +2101,15 @@ def inspect(job):
             row.update(status='blocked', message=str(error))
             if entry.get('skeletonConflict') and not entry['skeletonConflict']['confirmed']:
                 row['status'] = 'confirmation'
+        if pose_bone and row['status'] == 'ready' and not row.get('sharedMeshOwner'):
+            row.update(action='updatedRenamed' if row['action'] in ('renamed', 'updatedRenamed') else 'updated',
+                       repairImportSettings=True, poseMismatchBone=pose_bone,
+                       message=pose_bone + ' 的参考姿势与 FBX 第 0 帧不一致，将按第 0 帧重导模型。')
+            try:
+                if private_root_repair(obj, entry, pose_bone):
+                    row.update(repairOwnedRoot=True, message=row['message'] + ' 同步修复该模型独用骨架的参考姿势。')
+            except Exception as error:
+                row.update(status='blocked', message=str(error))
         if row['status'] == 'ready' and not row.get('sharedMeshOwner') and legacy_fbx_reimport_required(obj, entry):
             row.update(action='updatedRenamed' if row['action'] in ('renamed', 'updatedRenamed') else 'updated',
                        repairImportSettings=True, message='将重新导入当前 FBX，修复旧导入记录与模型内容不一致。')
@@ -2414,7 +2487,26 @@ def writable_skeleton(entry):
     return target
 
 
-def import_file(entry, destination):
+def reimport_model(library, model, entry, options):
+    # UE's FBX reimport factory replaces the task's import data with the mesh's
+    # saved data. Set only the two pose options there and keep all artist settings.
+    saved = {}
+    if entry['kind'] == 'skeletalMesh' and entry.get('useT0AsRefPose', True):
+        data = model.get_editor_property('asset_import_data')
+        if isinstance(data, unreal.FbxSkeletalMeshImportData):
+            saved = {key: data.get_editor_property(key) for key in ('update_skeleton_reference_pose', 'use_t0_as_ref_pose')}
+    try:
+        for key in saved:
+            data.set_editor_property(key, options.skeletal_mesh_import_data.get_editor_property(key))
+        if not library.reimport_linked_model(model, entry['sourcePath'], options):
+            raise RuntimeError('模型自动重新导入失败，未要求手动选择源文件')
+    except Exception:
+        for key, value in saved.items():
+            data.set_editor_property(key, value)
+        raise
+
+
+def import_file(entry, destination, repair_root=''):
     check_skeleton_extension_source_control(entry)
     if entry.get('skeletonAddedBones') or entry.get('skeletonParentChanges'):
         # Only confirmed imports may extend a shared skeleton. Check out before
@@ -2475,10 +2567,12 @@ def import_file(entry, destination):
             options.physics_asset = previous_physics
         if skeletal:
             options.skeleton = load(entry['skeletonPath'])
-            options.skeletal_mesh_import_data.set_editor_property('update_skeleton_reference_pose', False)
-            # AssetHive sets this only when the FBX scene pose equals every skin
-            # TransformLink, so broken BindPose nodes cannot misplace bones.
-            options.skeletal_mesh_import_data.set_editor_property('use_t0_as_ref_pose', bool(entry.get('useT0AsRefPose')))
+            if repair_root:
+                if not previous_model or not private_root_repair(previous_model, entry, repair_root):
+                    raise RuntimeError('独立骨架的引用或状态已变化，请重新检查。')
+                writable_skeleton(entry)
+            options.skeletal_mesh_import_data.set_editor_property('update_skeleton_reference_pose', bool(repair_root))
+            options.skeletal_mesh_import_data.set_editor_property('use_t0_as_ref_pose', bool(entry.get('useT0AsRefPose', True)))
             options.skeletal_mesh_import_data.set_editor_property('import_morph_targets', True)
         else:
             options.static_mesh_import_data.combine_meshes = True
@@ -2500,8 +2594,7 @@ def import_file(entry, destination):
         library = getattr(unreal, 'AssetHiveModelCatalogLibrary', None)
         if not library or not hasattr(library, 'reimport_linked_model'):
             raise RuntimeError('请更新 AssetHive 插件，以自动更新已关联模型')
-        if not library.reimport_linked_model(previous_model, entry['sourcePath'], task.options):
-            raise RuntimeError('模型自动重新导入失败，未要求手动选择源文件')
+        reimport_model(library, previous_model, entry, task.options)
         reimported = True
     else:
         unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
@@ -2510,6 +2603,10 @@ def import_file(entry, destination):
     if not isinstance(obj, expected) or (not reimported and not task.imported_object_paths):
         raise RuntimeError('UE 未返回预期类型的导入资产：' + entry['name'])
     if entry['kind'] == 'skeletalMesh':
+        if repair_root:
+            obj.get_editor_property('asset_import_data').set_editor_property('update_skeleton_reference_pose', False)
+        if entry.get('useT0AsRefPose', True) and not obj.get_editor_property('asset_import_data').get_editor_property('use_t0_as_ref_pose'):
+            raise RuntimeError('UE 未应用 FBX 第 0 帧参考姿势，请检查绑定模型的导入设置。')
         skeleton = obj.get_editor_property('skeleton')
         if owned_skeleton_entry(entry) and not load(entry['skeletonPath']):
             if skeleton == previous_skeleton:
@@ -2532,6 +2629,10 @@ def import_file(entry, destination):
                 raise RuntimeError('已有骨架与模型不兼容，未修改共享骨架')
         if skeleton != load(entry['skeletonPath']):
             raise RuntimeError('导入后的 Skeleton 不符合目标')
+        if repair_root:
+            root = skeleton.get_reference_pose().get_ref_bone_pose(repair_root)
+            if math.hypot(*root.translation.to_tuple()) > 0.05 or not EAL.save_loaded_asset(skeleton, only_if_is_dirty=False):
+                raise RuntimeError('独立骨架的根骨参考姿势未能修复或保存。')
         if entry.get('skeletonAddedBones') or entry.get('skeletonParentChanges'):
             actual = json.loads(unreal.AssetHiveModelCatalogLibrary.get_link_skeleton_bones(skeleton))
             names = {bone['name'].lower() for bone in actual}
@@ -2941,7 +3042,10 @@ def apply_job(job):
                                 raise RuntimeError(error)
                         elif not lod_only and not same_texture:
                             static_reimport = bool(obj and entry['kind'] == 'staticMesh')
-                            obj = import_file(entry, destination)
+                            if row.get('repairOwnedRoot'):
+                                obj = import_file(entry, destination, repair_root=row['poseMismatchBone'])
+                            else:
+                                obj = import_file(entry, destination)
                         if not weights_only and entry['kind'] in ('staticMesh', 'skeletalMesh'):
                             if (not lod_only and entry.get('config', {}).get('ignoreEmbeddedLods')
                                     or (reset or not lod_only) and entry.get('config', {}).get('lodReset')
@@ -3017,7 +3121,7 @@ def apply_job(job):
                 if cloth_package is not None:
                     assethive_sk_inventory.verify_preserved_cloth(obj, unreal.AssetHiveModelCatalogLibrary, preserved_cloth)
                     cloth_package = None
-                saved = {field: value for field, value in entry.items() if field not in ('bones', 'targetBones', 'skeletonHierarchyApproval', 'skeletonParentChanges', 'skeletonConflict')}
+                saved = {field: value for field, value in entry.items() if field not in ('bones', 't0LocalPose', 'targetBones', 'skeletonHierarchyApproval', 'skeletonParentChanges', 'skeletonConflict')}
                 if records.get(key, {}).get('linkRevision'):
                     saved['linkRevision'] = records[key]['linkRevision']
                 if entry['kind'] == 'material':
