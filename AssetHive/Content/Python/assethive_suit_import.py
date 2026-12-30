@@ -7,6 +7,8 @@ import re
 import traceback
 import time
 import unreal
+import assethive_monster_face as monster_face
+from types import SimpleNamespace
 from assethive_suit_cache import (desktop_texture_hashes, skeleton_source_bones as _skeleton_source_bones,
                                   source_hashes as _texture_source_hashes)
 
@@ -773,6 +775,8 @@ def material_parameters(parent, entry=None):
 
 def base_material_parameters(parent, entry=None):
     names = [str(name) for name in MEL.get_texture_parameter_names(parent)]
+    if entry and entry.get('config', {}).get('materialRole') == 'monsterEye':
+        return {channel: name for channel, name in monster_face.EYE_PARAMETERS.items() if name in names}
     # Existing-material updates resolve the active parent's parameters without an entry.
     if (entry and entry.get('config', {}).get('materialRole') == 'sharedBlockout'
             or not entry and set(SHARED_BLOCKOUT_PARAMETERS.values()).issubset(names)):
@@ -1161,9 +1165,14 @@ def current_material_values(obj, entry):
     if not isinstance(obj, unreal.MaterialInstanceConstant):
         return {}
     names = material_parameters(obj, entry)
+    channels = set(entry.get('textures', {}))
+    if entry.get('config', {}).get('materialRole') == 'monsterEye':
+        channels.update(monster_face.EYE_PARAMETERS)
+    if entry.get('config', {}).get('monsterOralBody'):
+        channels.update(('D', 'N'))
     return {'parent': object_path(obj.get_editor_property('parent')),
             'textures': {channel: object_path(MEL.get_material_instance_texture_parameter_value(obj, param))
-                         for channel, param in names.items() if channel in entry.get('textures', {})}}
+                         for channel, param in names.items() if channel in channels}}
 
 
 def material_conflicts(current, saved, entry):
@@ -1188,6 +1197,12 @@ def apply_material_textures(obj, entry, previous, resolved, decision='', repair=
     parent_changed = previous.get('config', {}).get('parentPath') != entry['config']['parentPath']
     saved_mapping = previous.get('textures', {})
     written = {}
+    if (parent_changed or not previous or decision == 'applyMapping') and (
+            entry['config'].get('materialRole') == 'monsterEye' or entry['config'].get('monsterOralBody')):
+        defaults = monster_face.default_maps(obj.get_editor_property('parent'), entry, SimpleNamespace(**globals()))
+        for channel, texture in defaults.items():
+            MEL.set_material_instance_texture_parameter_value(obj, parameters[channel], texture)
+            written[channel] = texture
     for channel, texture_key in entry['textures'].items():
         if channel not in parameters:
             raise RuntimeError('UE 手调母材质缺少参数：' + channel)
@@ -1373,7 +1388,6 @@ def validate_entry(entry, deleted_owners=()):
     resolve_hero_shared_materials(entry)
     if entry.get('publicMaterialRules'):
         import assethive_public_materials
-        from types import SimpleNamespace
         assethive_public_materials.remap_entry(entry, entry['publicMaterialRules'], SimpleNamespace(**globals()))
     if entry.get('validationError'):
         raise RuntimeError(entry['validationError'])
@@ -1412,6 +1426,11 @@ def validate_entry(entry, deleted_owners=()):
             raise RuntimeError('指定的共享材质不存在或类型不正确：' + path)
         if not EAL.does_asset_exist(path):
             entry['externalMaterials'][slot] = object_path(material)
+    if entry['kind'] == 'texture' and config.get('monsterOralBody'):
+        if entry.get('channel') != 'ORM' or not config.get('virtualTexture'):
+            raise RuntimeError('怪物口腔遮罩必须为 ORM 虚拟贴图')
+        monster_face.oral_map(entry, 'ORM', SimpleNamespace(**globals()))
+        return
     if entry['kind'] != 'material' and not os.path.isfile(entry.get('sourcePath', '')):
         raise RuntimeError('Managed source missing: ' + entry.get('sourcePath', ''))
     if entry.get('retainedAuxiliarySlots') and entry.get('materialHandoff', {}).get('version') != 2:
@@ -1554,8 +1573,13 @@ def validate_entry(entry, deleted_owners=()):
         if weapon_material_entry(entry):
             weapon_parent(entry)
             return
+        if config.get('materialRole') == 'monsterEye':
+            monster_face.default_maps(load(config['parentPath']), entry, SimpleNamespace(**globals()))
+            return
         if monster_material_entry(entry):
-            monster_parent(entry)
+            parent = monster_parent(entry)
+            if config.get('monsterOralBody'):
+                monster_face.default_maps(parent, entry, SimpleNamespace(**globals()))
             return
         parent = load(entry['config'].get('parentPath'))
         if not parent or not template_source(entry).startswith(TEMPLATE):
@@ -1841,6 +1865,7 @@ def inspect(job):
     assethive_material_handoff.prepare(job, saved_material_entry,
                                       lambda key: records.get(key, {}).get('path') or planned.get(key, {}).get('targetPath'),
                                       material_geometry_matches)
+    planned.update((item['key'], item) for suit in job['suits'] for item in suit['entries'])
     templates = job.get('materialTemplates', {})
     configured_paths = set()
     for suit in job['suits']:
@@ -2060,7 +2085,7 @@ def inspect(job):
                     saved = receipt(obj, previous)
                     # A material handoff can change the effective plan after the
                     # desktop fingerprint was computed. Compare actual fields.
-                    same_fingerprint = not entry.get('materialHandoff') and saved.get('fingerprint') == entry['fingerprint']
+                    same_fingerprint = not slot_repairs and not entry.get('materialHandoff') and saved.get('fingerprint') == entry['fingerprint']
                     same_content = same_entry_content(saved, entry)
                     if not same_content and entry['kind'] in ('staticMesh', 'skeletalMesh') and same_mesh_source(saved, entry):
                         comparable = {**entry, 'materials': saved.get('materials'), 'externalMaterials': saved.get('externalMaterials')}
@@ -2961,6 +2986,15 @@ def apply_job(job):
                         import_data = obj.get_editor_property('asset_import_data')
                         if import_data:
                             import_data.scripted_add_filename(entry['sourcePath'], 0, '')
+                elif entry['kind'] == 'texture' and entry['config'].get('monsterOralBody'):
+                    if not obj:
+                        source = monster_face.oral_map(entry, 'ORM', shared_api)
+                        directory, name = destination.rsplit('/', 1)
+                        obj = unreal.AssetToolsHelpers.get_asset_tools().duplicate_asset(name, directory, source)
+                        if not obj:
+                            raise RuntimeError('无法创建怪物口腔 ORM 副本')
+                    if decision != 'keepUE':
+                        apply_texture(obj, entry)
                 elif entry['kind'] == 'material' and 'blockoutMaterial' in entry.get('config', {}):
                     if decision != 'keepUE':
                         if entry['config'].get('sourceSlotOwner'):

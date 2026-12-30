@@ -78,6 +78,15 @@ def preserve_slots(entry, obj, api, planned=None):
         name = api.slot_name(slot)
         if not slot.material_interface:
             continue
+        if (mode == 'formal' and entry.get('config', {}).get('family') == 'monster'
+                and name in entry.get('sharedMaterialSlots', []) and name not in entry.get('publicMaterialExclusions', [])):
+            import assethive_monster_face as monster_face
+            current = api.object_path(slot.material_interface)
+            replacement = entry.get('externalMaterials', {}).get(name)
+            if (saved.get('key') == entry['key'] and monster_face.was_default(saved, name, current)
+                    and (entry.get('materials', {}).get(name) or replacement and not api.same_ue_package(current, replacement))):
+                repairs.append(name)
+                continue
         if mode == 'formal' and entry.get('kind') == 'staticMesh':
             target = (planned or {}).get(entry.get('materials', {}).get(name), {})
             textured = target.get('kind') == 'material' and target.get('textures')

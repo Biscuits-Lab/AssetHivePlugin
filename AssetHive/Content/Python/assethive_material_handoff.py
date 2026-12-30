@@ -3,6 +3,8 @@ import hashlib
 import json
 import re
 
+import assethive_monster_face as monster_face
+
 
 def _slot_identity(value):
     value = str(value or '')
@@ -137,6 +139,8 @@ def _prepare_rig(entry, planned, saved_entry, material_path):
     if same_delivery:
         slots = list(dict.fromkeys(slots + list(saved.get('slotNames', [])) + list(old)))
     explicit = set(handoff.get('explicitSlots', []))
+    defaults = monster_face.implicit_slots(entry) if mode == 'formal' else set()
+    explicit -= defaults
     entry['materials'], entry['externalMaterials'], entry['unresolvedMaterials'] = {}, {}, []
     entry['adoptStaticMaterials'] = True
     entry['materialBindings'] = []
@@ -144,6 +148,8 @@ def _prepare_rig(entry, planned, saved_entry, material_path):
     roles = entry.get('heroSharedRoles', {})
     for slot in slots:
         keep = same_delivery and not switch_mode and slot not in explicit
+        if slot in defaults and monster_face.was_default(saved, slot, saved.get('externalMaterials', {}).get(slot, '')):
+            keep = False
         binding = old.get(slot) if keep else None
         origin = 'existing' if binding else ''
         if not binding:
@@ -268,6 +274,8 @@ def prepare(job, saved_entry, material_path, geometry_matches):
                     entry['materials'][slot] = key
                 else:
                     entry['unresolvedMaterials'].append(slot)
+        if not job.get('associationSync') and not job.get('linkOnly') and not job.get('removalOnly'):
+            additions.extend(monster_face.prepare(suit, saved_entry))
         used = {key for entry in suit['entries'] for key in entry.get('materials', {}).values()}
         suit['entries'] = [entry for entry in suit['entries'] if not (
             entry.get('kind') == 'material' and 'blockoutMaterial' in entry.get('config', {}) and entry['key'] not in used)]
