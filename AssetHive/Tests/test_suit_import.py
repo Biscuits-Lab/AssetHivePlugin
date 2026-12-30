@@ -867,6 +867,18 @@ class SuitImportTests(unittest.TestCase):
         with patch.object(module.EAL, 'find_package_referencers_for_asset', return_value=[mesh.path], create=True) as refs:
             self.assertTrue(module.private_root_repair(mesh, entry, 'root'))
             self.assertFalse(module.private_root_repair(mesh, dict(entry, linkedSkeletonPath=rig.path), 'root'))
+            linked = dict(entry, config=dict(family='npc', ownSkeleton=False), targetPath=mesh.path,
+                          associationCanonicalPath=mesh.path, associationExistingPath=mesh.path,
+                          linkedSkeletonPath=rig.path, linkedCanonicalSkeletonPath=rig.path)
+            with patch.object(module, 'receipt', return_value=dict(entry, targetPath=mesh.path)):
+                self.assertTrue(module.private_root_repair(mesh, linked, 'root'))
+                self.assertFalse(module.private_root_repair(mesh, dict(linked, linkedCanonicalSkeletonPath='/Game/Other'), 'root'))
+                self.assertFalse(module.private_root_repair(mesh, dict(linked, associationExistingPath='/Game/Other'), 'root'))
+                refs.return_value = [mesh.path, '/Game/Cart/AS_Walk']
+                self.assertFalse(module.private_root_repair(mesh, linked, 'root'))
+                refs.return_value = [mesh.path]
+            with patch.object(module, 'receipt', return_value=linked):
+                self.assertFalse(module.private_root_repair(mesh, linked, 'root'))
             self.assertFalse(module.private_root_repair(mesh, dict(entry, config={'ownSkeleton':False}), 'root'))
             self.assertFalse(module.private_root_repair(mesh, dict(entry, targetBones=bones+[dict(name='other',parent='root')]), 'root'))
             self.assertFalse(module.private_root_repair(mesh, dict(entry, t0LocalPose={'root':['',1,2,3]}), 'root'))

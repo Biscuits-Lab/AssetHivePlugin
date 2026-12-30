@@ -252,8 +252,23 @@ def same_mesh_source(saved, entry):
 
 def private_root_repair(mesh, entry, bone):
     """Limit Skeleton writes to the same bad root on a proven single-mesh rig."""
-    if (not owned_skeleton_entry(entry) or entry.get('linkedSkeletonPath') or entry['config'].get('skeletonOverride')
-            or entry['t0LocalPose'].get(bone) != ['', 0, 0, 0] or not entry.get('targetBones')):
+    if (entry['config'].get('skeletonOverride') or entry['t0LocalPose'].get(bone) != ['', 0, 0, 0]
+            or not entry.get('targetBones')):
+        return False
+    if entry.get('linkedSkeletonPath'):
+        # Automatic association also links a mesh to its own original rig.
+        # Require the embedded creation receipt and unchanged canonical paths.
+        created = receipt(mesh)
+        if (not owned_skeleton_entry(created) or created.get('config', {}).get('skeletonOverride')
+                or created.get('linkedSkeletonPath') or created.get('key') != entry['key']
+                or str(EAL.get_metadata_tag(mesh, KEY)) != entry['key']
+                or not all(same_ue_package(path, object_path(mesh)) for path in (
+                    created.get('targetPath'), entry.get('associationCanonicalPath'),
+                    entry.get('associationExistingPath'), entry.get('targetPath')))
+                or not all(same_ue_package(path, entry['skeletonPath']) for path in (
+                    created.get('skeletonPath'), entry.get('linkedCanonicalSkeletonPath'), entry['linkedSkeletonPath']))):
+            return False
+    elif not owned_skeleton_entry(entry):
         return False
     skeleton = mesh.get_editor_property('skeleton')
     if (not skeleton or not same_ue_package(object_path(skeleton), entry['skeletonPath'])
