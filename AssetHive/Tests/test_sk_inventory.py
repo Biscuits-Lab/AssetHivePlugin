@@ -156,6 +156,13 @@ class EmbeddedClothTests(unittest.TestCase):
                 self.report['bindings'][1][field] = value
                 inventory.verify_preserved_cloth(self.mesh, self.library, before)
 
+    def test_external_ca_weights_only_cannot_claim_a_reference_pose_repair(self):
+        self.external()
+        self.row.update(repairImportSettings=True, poseMismatchBone='pelvis')
+        with self.assertRaisesRegex(RuntimeError, '参考姿势'):
+            self.protect(skeletonPath='/Game/Rig')
+        self.assertNotIn('preservedCloth', self.row)
+
     def test_external_ca_cannot_fall_back_to_destructive_geometry_import(self):
         self.external()
         with self.assertRaisesRegex(RuntimeError, '骨架'):

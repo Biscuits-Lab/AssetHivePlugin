@@ -192,6 +192,8 @@ def protect_reimport(obj, entry, row, prior, api, delivery=None):
                         raise RuntimeError('所选骨架与原模型不一致，无法保留内嵌布料。')
                     row['message'] = '保留未绑定的内嵌布料，更新模型。不会自动绑定布料。'
                 elif any(ref.get('ca') for ref in state['bindings']):
+                    if row.get('poseMismatchBone'):
+                        raise RuntimeError('参考姿势需要重导模型，当前外部 CA 只能保留布料并更新权重。请先核对配套布料，未改动模型。')
                     if not hasattr(library, 'reimport_character_skin_weights'):
                         raise RuntimeError('请更新 UE 插件并重启编辑器，当前版本不支持保留外部 CA 更新权重。')
                     if entry.get('skeletonPath') and not api.same_ue_package(entry['skeletonPath'], state['skeleton']):

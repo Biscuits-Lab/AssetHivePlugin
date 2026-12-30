@@ -853,6 +853,55 @@ class SuitImportTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, '无法签出'):
                 module.writable_skeleton(entry)
 
+    def test_root_repair_requires_tagged_single_user_rig_and_identical_hierarchy(self):
+        key = 'cart:skeletalMesh:01'
+        rig = Asset(key + ':skeleton', '/Game/Cart/SKEL_Cart', {})
+        root = types.SimpleNamespace(translation=types.SimpleNamespace(to_tuple=lambda: (30, 0, 0)))
+        rig.get_reference_pose = lambda: types.SimpleNamespace(get_ref_bone_pose=lambda _: root)
+        rig.get_outer = lambda: 'rig'
+        mesh = Asset(key, '/Game/Cart/SK_Cart', {})
+        mesh.get_editor_property = lambda _: rig
+        bones = [dict(name='root', parent='')]
+        entry = dict(key=key, skeletonPath=rig.path, config=dict(family='npc', ownSkeleton=True),
+                     bones=bones, targetBones=bones, t0LocalPose={'root': ['', 0, 0, 0]})
+        with patch.object(module.EAL, 'find_package_referencers_for_asset', return_value=[mesh.path], create=True) as refs:
+            self.assertTrue(module.private_root_repair(mesh, entry, 'root'))
+            self.assertFalse(module.private_root_repair(mesh, dict(entry, linkedSkeletonPath=rig.path), 'root'))
+            self.assertFalse(module.private_root_repair(mesh, dict(entry, config={'ownSkeleton':False}), 'root'))
+            self.assertFalse(module.private_root_repair(mesh, dict(entry, targetBones=bones+[dict(name='other',parent='root')]), 'root'))
+            self.assertFalse(module.private_root_repair(mesh, dict(entry, t0LocalPose={'root':['',1,2,3]}), 'root'))
+            refs.return_value = [mesh.path, '/Game/Cart/AS_Walk']
+            self.assertFalse(module.private_root_repair(mesh, entry, 'root'))
+            refs.return_value = [mesh.path]
+            rig.tags[module.KEY] = ''
+            self.assertFalse(module.private_root_repair(mesh, entry, 'root'))
+
+    def test_t0_reimport_updates_saved_fbx_pose_options_and_restores_them_on_failure(self):
+        class Data(dict):
+            get_editor_property = dict.__getitem__
+            set_editor_property = dict.__setitem__
+
+        data = Data(use_t0_as_ref_pose=False, update_skeleton_reference_pose=True, import_morph_targets=False)
+        original = data.copy()
+        mesh = types.SimpleNamespace(get_editor_property=lambda name: data)
+        task = types.SimpleNamespace(skeletal_mesh_import_data=Data(use_t0_as_ref_pose=True, update_skeleton_reference_pose=False))
+        entry = dict(kind='skeletalMesh', sourcePath='bird.fbx', useT0AsRefPose=True)
+        def reimport(model, source, options):
+            self.assertEqual(data, dict(original, use_t0_as_ref_pose=True, update_skeleton_reference_pose=False))
+            return success
+
+        library = types.SimpleNamespace(reimport_linked_model=reimport)
+        with patch.object(module.unreal, 'FbxSkeletalMeshImportData', Data, create=True):
+            success = False
+            with self.assertRaisesRegex(RuntimeError, '重新导入失败'):
+                module.reimport_model(library, mesh, entry, task)
+            self.assertEqual(data, original)
+            success = True
+            module.reimport_model(library, mesh, entry, task)
+            self.assertTrue(data['use_t0_as_ref_pose'])
+            self.assertFalse(data['update_skeleton_reference_pose'])
+            self.assertFalse(data['import_morph_targets'])
+
     def test_skeleton_extension_rechecks_before_any_fbx_import(self):
         entry = {'skeletonPath': '/Game/Common/SKEL_Test', 'skeletonAddedBones': ['cloth']}
         with patch.object(module, 'check_skeleton_extension_source_control', side_effect=RuntimeError('骨架不是最新版本')) as check, patch.object(module, 'load') as load:
@@ -1373,6 +1422,61 @@ class SuitImportTests(unittest.TestCase):
     def inspect(self, objects, owned=None, validate=None):
         with patch.object(module, 'read_registry', return_value=self.records), patch.object(module, 'load', side_effect=objects.get), patch.object(module, 'owned_objects', return_value=owned or {}), patch.object(module, 'validate_entry', side_effect=validate):
             return module.inspect(self.job)
+
+    def test_same_source_monster_repairs_a_disabled_t0_once_and_rechecks_the_skeleton(self):
+        class Data(dict):
+            get_editor_property = dict.__getitem__
+
+        rig = Asset('rig', '/Game/Test/SKEL_Bird', {})
+        self.entry.update(kind='skeletalMesh', name='SK_Bird', sourcePath=str(script), sourceHash='same',
+                          targetPath=module.MONSTER_ROOT + 'Bird/Mesh/SK_Bird', config={'family': 'monster'},
+                          skeletonPath=rig.path, materials={}, externalMaterials={})
+        module.normalize_character_lod_policy(self.job)
+        mesh = Asset(self.entry['key'], self.entry['targetPath'], self.entry)
+        self.records[self.entry['key']] = {**self.entry, 'path': mesh.path}
+        zero = types.SimpleNamespace(to_tuple=lambda: (0, 0, 0))
+        data = Data(use_t0_as_ref_pose=False, import_uniform_scale=1.0, import_translation=zero, import_rotation=zero)
+        transform = types.SimpleNamespace(translation=zero, rotation=types.SimpleNamespace(to_tuple=lambda: (0, 0, 0, -1)))
+        component = types.SimpleNamespace(set_skeletal_mesh_asset=lambda _: None, get_bone_index=lambda _: 1,
+                                          get_parent_bone=lambda _: 'root', get_ref_pose_transform=lambda _: transform)
+        mesh.get_editor_property = lambda name: {'skeleton': rig, 'asset_import_data': data}.get(name, [])
+        objects = {mesh.path: mesh, rig.path: rig}
+        self.entry.update(useT0AsRefPose=True)
+        with patch.object(module.unreal, 'FbxSkeletalMeshImportData', Data, create=True), \
+             patch.object(module.unreal, 'SkeletalMeshComponent', return_value=component, create=True):
+            self.assertEqual(self.inspect(objects)['entries'][0]['action'], 'unchanged')
+            self.entry['t0LocalPose'] = {'wing': ['root', 0.001, 0, 0, 0, 0, 0, 1]}
+            self.assertEqual(self.inspect(objects)['entries'][0]['action'], 'unchanged')
+            self.entry['t0LocalPose'] = {'wing': ['root', 0, 0, 0, 0, 1, 0, 0]}
+            for mode in ('linkOnly', 'associationSync'):
+                self.assertFalse(module.mismatched_pose_bone({mode: True}, mesh, self.entry))
+            row = self.inspect(objects)['entries'][0]
+            self.assertEqual(row['status'], 'ready', row)
+            self.assertEqual(row['action'], 'updated')
+            self.assertEqual(row['poseMismatchBone'], 'wing')
+            self.assertTrue(row['repairImportSettings'])
+            self.assertTrue(self.entry['skeletonImportRequired'])
+            self.assertFalse(data['use_t0_as_ref_pose'], 'inspection must not edit the mesh')
+            data['use_t0_as_ref_pose'] = True
+            self.assertEqual(self.inspect(objects)['entries'][0]['action'], 'unchanged')
+            self.assertFalse(self.entry['skeletonImportRequired'])
+
+    def test_npc_root_displacement_respects_authored_import_offsets(self):
+        class Data(dict):
+            get_editor_property = dict.__getitem__
+        zero = types.SimpleNamespace(to_tuple=lambda: (0, 0, 0))
+        data = Data(use_t0_as_ref_pose=False, import_uniform_scale=1.0, import_translation=zero, import_rotation=zero)
+        mesh = types.SimpleNamespace(get_editor_property=lambda _: data)
+        entry = dict(kind='skeletalMesh', config={'family': 'npc'}, useT0AsRefPose=True, t0LocalPose={'root': ['', 0, 0, 0]})
+        offset = types.SimpleNamespace(to_tuple=lambda: (-208.5, 467.3, 201.2))
+        component = types.SimpleNamespace(set_skeletal_mesh_asset=lambda _: None, get_bone_index=lambda _: 0,
+                                          get_parent_bone=lambda _: 'None',
+                                          get_ref_pose_transform=lambda _: types.SimpleNamespace(translation=offset))
+        with patch.object(module.unreal, 'FbxSkeletalMeshImportData', Data, create=True), \
+             patch.object(module.unreal, 'SkeletalMeshComponent', return_value=component, create=True):
+            self.assertEqual(module.mismatched_pose_bone({}, mesh, entry), 'root')
+            data['import_translation'] = offset
+            self.assertFalse(module.mismatched_pose_bone({}, mesh, entry))
 
     def test_unchanged_sk_in_a_package_never_checks_or_extends_the_public_skeleton(self):
         import copy
