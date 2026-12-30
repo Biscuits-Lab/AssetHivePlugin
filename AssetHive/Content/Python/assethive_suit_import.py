@@ -214,6 +214,23 @@ def same_mesh_source(saved, entry):
             == {key: value for key, value in entry.get('config', {}).items() if key not in independent})
 
 
+def missing_owned_weapon_rig(entry, linked_path, mesh):
+    """A stale automatic link cannot turn a missing private rig into a required shared rig."""
+    config = entry.get('config', {})
+    if (entry.get('kind') != 'skeletalMesh' or config.get('family') not in ('monster', 'npc')
+            or not config.get('ownSkeleton') or config.get('skeletonOverride')):
+        return False
+    directory, _, name = entry.get('targetPath', '').rpartition('/')
+    if not name.startswith('SK_WP_') or not directory.startswith('/Game/'):
+        return False
+    expected = directory + '/SKEL_' + name[3:]
+    if not same_ue_package(linked_path, expected) or not same_ue_package(entry.get('skeletonPath'), expected):
+        return False
+    if mesh and (not isinstance(mesh, unreal.SkeletalMesh) or mesh.get_editor_property('skeleton')):
+        return False
+    return not EAL.does_asset_exist(expected)
+
+
 def preserve_existing_character_layout(entry, previous, resolved_path=None):
     """New Monster/NPC directory rules apply to new assets, not implicit moves."""
     if entry.get('ownerRename'):
@@ -245,7 +262,10 @@ def preserve_existing_character_layout(entry, previous, resolved_path=None):
                 entry['linkedCanonicalSkeletonPath'] = entry.get('skeletonPath', '')
                 entry['skeletonPath'] = entry['linkedSkeletonPath'] = object_path(skeleton).split('.', 1)[0]
             else:
-                entry['skeletonPath'] = previous.get('linkedSkeletonPath') or previous.get('skeletonPath', entry.get('skeletonPath'))
+                linked = previous.get('linkedSkeletonPath') or previous.get('skeletonPath', entry.get('skeletonPath'))
+                if missing_owned_weapon_rig(entry, linked, mesh):
+                    return  # Keep normal helper validation and creation at the canonical target.
+                entry['skeletonPath'] = linked
             entry['config'] = {**entry['config'], 'ownSkeleton': False, 'createPhysicsAsset': False,
                                'physicsAssetPath': object_path(physics).split('.', 1)[0] if skeleton else previous.get('config', {}).get('physicsAssetPath', '')}
             skeleton = skeleton or load(entry['skeletonPath'])
@@ -1863,7 +1883,8 @@ def inspect(job):
             if (previous.get('linkedSkeletonPath') and entry.get('config', {}).get('ownSkeleton')
                     and not entry.get('config', {}).get('skeletonOverride')
                     and same_ue_package(previous.get('targetPath'), entry.get('targetPath'))
-                    and same_ue_package(previous.get('linkedCanonicalSkeletonPath', previous.get('skeletonPath')), entry.get('skeletonPath'))):
+                    and same_ue_package(previous.get('linkedCanonicalSkeletonPath', previous.get('skeletonPath')), entry.get('skeletonPath'))
+                    and not missing_owned_weapon_rig(entry, previous['linkedSkeletonPath'], obj)):
                 entry['linkedSkeletonPath'] = previous['linkedSkeletonPath']
                 entry['linkedCanonicalSkeletonPath'] = previous.get('linkedCanonicalSkeletonPath', previous.get('skeletonPath'))
                 entry['skeletonPath'] = previous['linkedSkeletonPath']
