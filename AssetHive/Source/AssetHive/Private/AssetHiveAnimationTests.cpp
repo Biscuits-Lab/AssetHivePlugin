@@ -107,7 +107,9 @@ bool FAssetHiveAnimationImportTest::RunTest(const FString& Parameters)
     Config->SetStringField(TEXT("animationLength"), TEXT("exportedTime"));
     Config->SetStringField(TEXT("overwrite"), TEXT("reimport"));
     Config->SetBoolField(TEXT("showImportDialog"), false);
+    Config->SetBoolField(TEXT("requirePreviewMesh"), true);
     Config->SetBoolField(TEXT("allowEngineCompressionFallback"), FParse::Param(FCommandLine::Get(), TEXT("AssetHiveAnimationInvalidDefaults")));
+    const FString MeshPackagePath = Mesh->GetOutermost()->GetName();
     auto Entry = MakeShared<FJsonObject>();
     Entry->SetStringField(TEXT("key"), TEXT("fixture"));
     Entry->SetStringField(TEXT("kind"), TEXT("animSequence"));
@@ -115,11 +117,18 @@ bool FAssetHiveAnimationImportTest::RunTest(const FString& Parameters)
     Entry->SetStringField(TEXT("sourcePath"), Source);
     Entry->SetStringField(TEXT("targetPath"), Folder + TEXT("/AS_Fixture"));
     Entry->SetStringField(TEXT("skeletonPath"), Mesh->GetSkeleton()->GetPathName().LeftChop(Mesh->GetSkeleton()->GetName().Len() + 1));
+    Entry->SetStringField(TEXT("previewMeshPath"), MeshPackagePath);
     Entry->SetObjectField(TEXT("config"), Config);
     auto Job = MakeShared<FJsonObject>();
     Job->SetNumberField(TEXT("version"), 1);
     Job->SetArrayField(TEXT("animations"), {MakeShared<FJsonValueObject>(Entry)});
     const auto Status = [&]() { return AssetHiveAnimationImport::Run(Job, NoProgress)->GetArrayField(TEXT("entries"))[0]->AsObject(); };
+    // Missing Preview Skeletal Mesh must block new animation import when requirePreviewMesh is true.
+    Entry->SetStringField(TEXT("previewMeshPath"), TEXT(""));
+    TestEqual(TEXT("Missing PreviewMesh blocks new animation"), Status()->GetStringField(TEXT("status")), FString(TEXT("failed")));
+    Entry->SetStringField(TEXT("previewMeshPath"), TEXT("/Game/AssetHiveAnimationValidation/MissingPreviewMesh"));
+    TestEqual(TEXT("Non-existent PreviewMesh blocks new animation"), Status()->GetStringField(TEXT("status")), FString(TEXT("failed")));
+    Entry->SetStringField(TEXT("previewMeshPath"), MeshPackagePath);
     auto InvalidEntry = MakeShared<FJsonObject>();
     InvalidEntry->Values = Entry->Values;
     InvalidEntry->SetStringField(TEXT("key"), TEXT("invalid"));
@@ -136,6 +145,8 @@ bool FAssetHiveAnimationImportTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("Native animation import succeeds"), FirstImport->GetStringField(TEXT("status")), FString(TEXT("success")));
     auto* Animation = LoadObject<UAnimSequence>(nullptr, *(Folder + TEXT("/AS_Fixture.AS_Fixture")));
     if (!TestNotNull(TEXT("AnimSequence exists"), Animation)) return false;
+    TestTrue(TEXT("PreviewSkeletalMesh assigned on new import"), Animation->GetPreviewMesh() == Mesh);
+    TestEqual(TEXT("Receipt includes saved previewMeshPath"), FirstImport->GetStringField(TEXT("previewMeshPath")), MeshPackagePath);
     TestTrue(TEXT("Root motion enabled"), Animation->bEnableRootMotion);
     TestTrue(TEXT("Root lock enabled"), Animation->bForceRootLock);
     const auto* Data = Cast<UFbxAnimSequenceImportData>(Animation->AssetImportData);
@@ -148,10 +159,14 @@ bool FAssetHiveAnimationImportTest::RunTest(const FString& Parameters)
     }
     Config->SetBoolField(TEXT("enableRootMotion"), false);
     Config->SetBoolField(TEXT("forceRootLock"), false);
+    // Reimport with empty PreviewMesh keeps existing PreviewMesh without blocking.
+    Entry->SetStringField(TEXT("previewMeshPath"), TEXT(""));
     const auto Reimport = Status();
     TestEqual(TEXT("Reimport succeeds"), Reimport->GetStringField(TEXT("status")), FString(TEXT("success")));
     TestEqual(TEXT("Reimport is reported"), Reimport->GetStringField(TEXT("action")), FString(TEXT("reimported")));
     TestTrue(TEXT("Existing object/reference retained"), LoadObject<UAnimSequence>(nullptr, *Animation->GetPathName()) == Animation);
+    TestTrue(TEXT("Reimport retains existing PreviewMesh"), Animation->GetPreviewMesh() == Mesh);
+    Entry->SetStringField(TEXT("previewMeshPath"), MeshPackagePath);
     TestFalse(TEXT("Root motion choice applied"), Animation->bEnableRootMotion);
     TestFalse(TEXT("Root lock choice applied"), Animation->bForceRootLock);
     const FString Filename = FPackageName::LongPackageNameToFilename(Animation->GetOutermost()->GetName(), FPackageName::GetAssetPackageExtension());

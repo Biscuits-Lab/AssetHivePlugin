@@ -4,6 +4,7 @@
 #include "Animation/AnimCurveCompressionSettings.h"
 #include "AnimationUtils.h"
 #include "Animation/Skeleton.h"
+#include "Engine/SkeletalMesh.h"
 #include "Editor.h"
 #include "ContentBrowserModule.h"
 #include "ISourceControlModule.h"
@@ -94,13 +95,15 @@ namespace
     TSharedRef<FJsonObject> ImportOne(const TSharedRef<FJsonObject>& Entry, bool bValidateOnly = false, FBatchDialogState* BatchState = nullptr)
     {
         auto Result = MakeShared<FJsonObject>();
-        FString Key, Name, Source, Target, SkeletonPath, Kind;
+        FString Key, Name, Source, Target, SkeletonPath, PreviewMeshPath, Kind;
         Entry->TryGetStringField(TEXT("key"), Key);
         Entry->TryGetStringField(TEXT("name"), Name);
         Entry->TryGetStringField(TEXT("kind"), Kind);
         Entry->TryGetStringField(TEXT("sourcePath"), Source);
         Entry->TryGetStringField(TEXT("targetPath"), Target);
         Entry->TryGetStringField(TEXT("skeletonPath"), SkeletonPath);
+        Entry->TryGetStringField(TEXT("previewMeshPath"), PreviewMeshPath);
+        const bool bPreviewMeshAuto = Flag(Entry, TEXT("previewMeshAuto"), false);
         Result->SetStringField(TEXT("key"), Key);
         Result->SetStringField(TEXT("path"), Target);
         const auto Fail = [&Result](const FString& Message)
@@ -110,8 +113,9 @@ namespace
             return Result;
         };
         if (Key.IsEmpty() || Kind != TEXT("animSequence") || !GamePath(Target)
-            || FPackageName::GetLongPackageAssetName(Target) != Name || (!SkeletonPath.IsEmpty() && !GamePath(SkeletonPath)))
-            return Fail(TEXT("动画名称、目标路径或 Skeleton 路径不合法"));
+            || FPackageName::GetLongPackageAssetName(Target) != Name || (!SkeletonPath.IsEmpty() && !GamePath(SkeletonPath))
+            || (!PreviewMeshPath.IsEmpty() && !GamePath(PreviewMeshPath)))
+            return Fail(TEXT("动画名称、目标路径、Skeleton 或 Preview Skeletal Mesh 路径不合法"));
         if (!Source.EndsWith(TEXT(".fbx"), ESearchCase::IgnoreCase) || !FPaths::FileExists(Source))
             return Fail(TEXT("动画 FBX 文件不存在：") + Source);
         const TSharedPtr<FJsonObject>* ConfigPtr = nullptr;
@@ -129,7 +133,22 @@ namespace
             || SampleRate != 60 || Length != TEXT("exportedTime") || Overwrite != TEXT("reimport"))
             return Fail(TEXT("不支持的动画导入设置，请更新 AssetHive"));
         const bool bShowDialog = Flag(Config, TEXT("showImportDialog"), true) && !IsRunningCommandlet();
-        const FString RequestedSkeletonKey = SkeletonPath.ToLower();
+        const bool bRequirePreviewMesh = Flag(Config, TEXT("requirePreviewMesh"), false);
+        const FString RequestedSkeletonKey = !SkeletonPath.IsEmpty()
+            ? SkeletonPath.ToLower()
+            : (!PreviewMeshPath.IsEmpty() ? (TEXT("preview:") + PreviewMeshPath.ToLower()) : FString());
+        USkeletalMesh* PreviewMesh = nullptr;
+        if (!PreviewMeshPath.IsEmpty())
+        {
+            const FString PreviewMeshObjectPath = PreviewMeshPath + TEXT(".") + FPackageName::GetLongPackageAssetName(PreviewMeshPath);
+            PreviewMesh = LoadObject<USkeletalMesh>(nullptr, *PreviewMeshObjectPath, nullptr, LOAD_NoWarn | LOAD_Quiet);
+            if (!PreviewMesh)
+            {
+                PreviewMesh = LoadObject<USkeletalMesh>(nullptr, *PreviewMeshPath, nullptr, LOAD_NoWarn | LOAD_Quiet);
+            }
+            if (!PreviewMesh) return Fail(TEXT("Preview Skeletal Mesh 不存在或不是骨骼网格：") + PreviewMeshPath);
+            if (!PreviewMesh->GetSkeleton()) return Fail(TEXT("Preview Skeletal Mesh 缺少关联骨架：") + PreviewMeshPath);
+        }
         USkeleton* Skeleton = nullptr;
         if (!bValidateOnly && BatchState)
         {
@@ -141,8 +160,8 @@ namespace
         if (!Skeleton && !SkeletonPath.IsEmpty())
         {
             Skeleton = LoadObject<USkeleton>(nullptr, *SkeletonPath, nullptr, LOAD_NoWarn | LOAD_Quiet);
+            if (!Skeleton) return Fail(TEXT("Skeleton 不存在：") + SkeletonPath);
         }
-        if (!Skeleton && (!SkeletonPath.IsEmpty() || !bShowDialog)) return Fail(TEXT("Skeleton 不存在：") + SkeletonPath);
         const FString ObjectPath = Target + TEXT(".") + Name;
         const FString TargetFilename = FPackageName::LongPackageNameToFilename(Target, FPackageName::GetAssetPackageExtension());
         if (IFileManager::Get().FileExists(*TargetFilename) && IFileManager::Get().IsReadOnly(*TargetFilename))
@@ -155,8 +174,18 @@ namespace
         if (Existing && Existing->GetOutermost()->IsDirty())
             return Fail(TEXT("目标动画有未保存修改，请先在 UE 中处理后重试：") + Target);
         if (Existing && !Skeleton) Skeleton = Existing->GetSkeleton();
+        if (!Skeleton && PreviewMesh && PreviewMesh->GetSkeleton()) Skeleton = PreviewMesh->GetSkeleton();
+        if (!Skeleton && !bShowDialog) return Fail(TEXT("Skeleton 不存在：") + SkeletonPath);
         if (Existing && Existing->GetSkeleton() != Skeleton)
             return Fail(TEXT("已有动画使用不同 Skeleton，请选择原 Skeleton 或更换目标目录"));
+        if (!Existing && bRequirePreviewMesh && !PreviewMesh)
+            return Fail(TEXT("新增动画必须指定有效的 Preview Skeletal Mesh，请先在 AssetHive 发送窗口填写"));
+        if (PreviewMesh && Skeleton)
+        {
+            USkeleton* MeshSkeleton = PreviewMesh->GetSkeleton();
+            if (!MeshSkeleton || !MeshSkeleton->IsCompatibleForEditor(Skeleton))
+                return Fail(TEXT("Preview Skeletal Mesh 与目标 Skeleton 不兼容，请重新选择：") + PreviewMeshPath);
+        }
 
         UAnimBoneCompressionSettings* BoneSettings = Existing ? Existing->BoneCompressionSettings.Get() : FAnimationUtils::GetDefaultAnimationBoneCompressionSettings();
         UAnimCurveCompressionSettings* CurveSettings = Existing ? Existing->CurveCompressionSettings.Get() : FAnimationUtils::GetDefaultAnimationCurveCompressionSettings();
@@ -386,6 +415,33 @@ namespace
         }
         // Wait before replacing settings used by the factory's async compression.
         Animation->WaitOnExistingCompression();
+        USkeletalMesh* TargetPreviewMesh = nullptr;
+        if (Existing && Existing->GetPreviewMesh() && bPreviewMeshAuto)
+        {
+            TargetPreviewMesh = Existing->GetPreviewMesh();
+        }
+        else if (PreviewMesh)
+        {
+            TargetPreviewMesh = PreviewMesh;
+        }
+        if (TargetPreviewMesh)
+        {
+            USkeleton* ActualSkeleton = Animation->GetSkeleton();
+            USkeleton* MeshSkeleton = TargetPreviewMesh->GetSkeleton();
+            if (!ActualSkeleton || !MeshSkeleton || !MeshSkeleton->IsCompatibleForEditor(ActualSkeleton))
+                return Fail(TEXT("Preview Skeletal Mesh 与导入后的骨架不兼容，未保存：") + TargetPreviewMesh->GetOutermost()->GetName());
+            Animation->SetPreviewMesh(TargetPreviewMesh, /*bMarkAsDirty=*/false);
+            if (!Existing)
+            {
+                // 仅首次新增导入时用 Preview Skeletal Mesh 初始化 RetargetSourceAsset，避免重导覆盖已有设置
+                Animation->SetRetargetSourceAsset(TargetPreviewMesh);
+                Animation->UpdateRetargetSourceAssetData();
+            }
+        }
+        else if (!Existing && bRequirePreviewMesh)
+        {
+            return Fail(TEXT("新增动画必须指定有效的 Preview Skeletal Mesh，未保存"));
+        }
         Animation->BoneCompressionSettings = BoneSettings;
         Animation->CurveCompressionSettings = CurveSettings;
         Animation->bEnableRootMotion = Flag(Config, TEXT("enableRootMotion"), true);
@@ -434,6 +490,8 @@ namespace
             ? TEXT("已保存；本次动画使用 UE 默认压缩，工程配置未修改") : TEXT("已保存"));
         if (Animation->GetSkeleton())
             Result->SetStringField(TEXT("skeletonPath"), Animation->GetSkeleton()->GetOutermost()->GetName());
+        if (USkeletalMesh* SavedPreviewMesh = Animation->GetPreviewMesh())
+            Result->SetStringField(TEXT("previewMeshPath"), SavedPreviewMesh->GetOutermost()->GetName());
         return Result;
     }
 }

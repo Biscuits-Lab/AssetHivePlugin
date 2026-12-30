@@ -14,6 +14,8 @@
 #include "Misc/ConfigCacheIni.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
+#include "Serialization/JsonWriter.h"
+#include "Policies/CondensedJsonPrintPolicy.h"
 #include "Framework/Notifications/NotificationManager.h"
 #include "UObject/StrongObjectPtr.h"
 #include "PropertyEditorModule.h"
@@ -125,6 +127,7 @@ void FAssetHiveModule::OnTCPMessageReceived(const FString& Message)
                                                  MakeShared<FJsonValueString>(TEXT("characterUpgradeV1")),
                                                  MakeShared<FJsonValueString>(TEXT("characterAnimationV1")),
 												 MakeShared<FJsonValueString>(TEXT("animationProvenanceV1")),
+                                                 MakeShared<FJsonValueString>(TEXT("animationPreviewMeshV1")),
                                                  MakeShared<FJsonValueString>(TEXT("characterAnimationInspectV1")),
                                                  MakeShared<FJsonValueString>(TEXT("atlasTextureOnly"))});
         Info->SetNumberField(TEXT("protocolVersion"), 2);
