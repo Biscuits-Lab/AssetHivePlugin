@@ -214,6 +214,23 @@ def same_mesh_source(saved, entry):
             == {key: value for key, value in entry.get('config', {}).items() if key not in independent})
 
 
+def missing_owned_weapon_rig(entry, linked_path, mesh):
+    """A stale automatic link cannot turn a missing private rig into a required shared rig."""
+    config = entry.get('config', {})
+    if (entry.get('kind') != 'skeletalMesh' or config.get('family') not in ('monster', 'npc')
+            or not config.get('ownSkeleton') or config.get('skeletonOverride')):
+        return False
+    directory, _, name = entry.get('targetPath', '').rpartition('/')
+    if not name.startswith('SK_WP_') or not directory.startswith('/Game/'):
+        return False
+    expected = directory + '/SKEL_' + name[3:]
+    if not same_ue_package(linked_path, expected) or not same_ue_package(entry.get('skeletonPath'), expected):
+        return False
+    if mesh and (not isinstance(mesh, unreal.SkeletalMesh) or mesh.get_editor_property('skeleton')):
+        return False
+    return not EAL.does_asset_exist(expected)
+
+
 def preserve_existing_character_layout(entry, previous, resolved_path=None):
     """New Monster/NPC directory rules apply to new assets, not implicit moves."""
     if entry.get('ownerRename'):
@@ -245,7 +262,10 @@ def preserve_existing_character_layout(entry, previous, resolved_path=None):
                 entry['linkedCanonicalSkeletonPath'] = entry.get('skeletonPath', '')
                 entry['skeletonPath'] = entry['linkedSkeletonPath'] = object_path(skeleton).split('.', 1)[0]
             else:
-                entry['skeletonPath'] = previous.get('linkedSkeletonPath') or previous.get('skeletonPath', entry.get('skeletonPath'))
+                linked = previous.get('linkedSkeletonPath') or previous.get('skeletonPath', entry.get('skeletonPath'))
+                if missing_owned_weapon_rig(entry, linked, mesh):
+                    return  # Keep normal helper validation and creation at the canonical target.
+                entry['skeletonPath'] = linked
             entry['config'] = {**entry['config'], 'ownSkeleton': False, 'createPhysicsAsset': False,
                                'physicsAssetPath': object_path(physics).split('.', 1)[0] if skeleton else previous.get('config', {}).get('physicsAssetPath', '')}
             skeleton = skeleton or load(entry['skeletonPath'])
@@ -1863,7 +1883,8 @@ def inspect(job):
             if (previous.get('linkedSkeletonPath') and entry.get('config', {}).get('ownSkeleton')
                     and not entry.get('config', {}).get('skeletonOverride')
                     and same_ue_package(previous.get('targetPath'), entry.get('targetPath'))
-                    and same_ue_package(previous.get('linkedCanonicalSkeletonPath', previous.get('skeletonPath')), entry.get('skeletonPath'))):
+                    and same_ue_package(previous.get('linkedCanonicalSkeletonPath', previous.get('skeletonPath')), entry.get('skeletonPath'))
+                    and not missing_owned_weapon_rig(entry, previous['linkedSkeletonPath'], obj)):
                 entry['linkedSkeletonPath'] = previous['linkedSkeletonPath']
                 entry['linkedCanonicalSkeletonPath'] = previous.get('linkedCanonicalSkeletonPath', previous.get('skeletonPath'))
                 entry['skeletonPath'] = previous['linkedSkeletonPath']
@@ -2738,6 +2759,7 @@ def apply_job(job):
     suit_by_key = {entry['key']: suit for suit in job['suits'] for entry in suit['entries']}
     resolved = {}
     supplemental_rows = []
+    updated_monsters = []
     pending_count = sum(row['action'] not in ('unchanged', 'retained') for row in checked['entries'])
     families = {asset.get('family', 'suit') for asset in job['suits']}
     labels = {'suit': '套装', 'weapon': '武器', 'monster': '怪物', 'npc': 'NPC', 'hair': '头发', 'face': '脸部', 'item': '玩法物件'}
@@ -3114,6 +3136,8 @@ def apply_job(job):
                     stage = time.perf_counter()
                     write_registry(records)
                     timings['registryMs'] += round((time.perf_counter() - stage) * 1000)
+                if ensure_joints:
+                    updated_monsters.append(row)
             except Exception as error:
                 row.update(status='failed', message=str(error))
                 if cloth_package is not None:
@@ -3125,6 +3149,17 @@ def apply_job(job):
                 unreal.log_error('AssetHive Suit: ' + traceback.format_exc())
     checked['entries'].extend(supplemental_rows)
     ensure_job_saved(checked['entries'], resolved, by_key)
+    for row in updated_monsters:
+        if row['status'] != 'success':
+            continue
+        try:
+            import assethive_groom_bindings
+            count = assethive_groom_bindings.queue_for_mesh(resolved[row['key']])
+            if count:
+                row['message'] = (row.get('message', '') + f' 已安排 {count} 个 Groom 绑定预加载，编译完成后显示毛发。').strip()
+        except Exception as error:
+            # Optional cache warming must not turn a saved mesh into a failed send.
+            unreal.log_warning('AssetHive Groom: 无法安排预加载 ' + row['path'] + ' ' + str(error))
     if removal_rows:
         from types import SimpleNamespace
         import assethive_resource_removals
